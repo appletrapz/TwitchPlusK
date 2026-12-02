@@ -62,6 +62,7 @@ TwitchPlusK_FILES = \
     Sources/System/tpK-system-tab-and-launch.m \
     Sources/System/tpK-system-autoclaim.m \
     Sources/System/tpK-system-update-checker.m \
+    Sources/System/tpK-system-tablet-ultralight.m \
     Sources/UI/tpK-ui-feedback.m \
     Sources/UI/tpK-oled-mode.m
 
