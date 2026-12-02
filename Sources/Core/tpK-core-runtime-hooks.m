@@ -27,6 +27,7 @@
 #import "UI/tpK-oled-mode.h"
 #import "System/tpK-system-player-gestures.h"
 #import "System/tpK-system-player-controls.h"
+#import "System/tpK-system-tablet-ultralight.h"
 
 
 // ────────────────────────────────────────────────────────────
@@ -714,6 +715,10 @@ static void tpk_setupChannelResolverBindings(void) {
 
 __attribute__((constructor))
 static void TwitchTPKInit(void) {
+    // iPad: force Twitch's React Native stream page and chat (Eppo flag).
+    // Must run before Twitch creates its Eppo client and reads saved flags.
+    TPKTabletUltralightSetup();
+
     tpk_setupChannelResolverBindings();
     TPKChannelResolverSetup();
 
