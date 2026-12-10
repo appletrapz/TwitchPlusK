@@ -645,6 +645,30 @@ static void tpk_swizzle_websocket(void) {
 - (void)tpk_rnChatWebSocket:(id)webSocket didReceiveMessage:(id)message;
 @end
 
+// Reports "@...room-id=123... :tmi.twitch.tv ROOMSTATE #login" to the channel
+// resolver. That is the only identity an offline channel's chat provides,
+// since no player is opened for it.
+static void tpk_noteRoomStateFrame(NSString *text) {
+    if (![text containsString:@" ROOMSTATE #"]) return;
+    // Only Twitch's own announcement counts: "<tags> :tmi.twitch.tv ROOMSTATE #login".
+    // A chat message that merely contains the words must not change the channel.
+    static NSString *const kCommand = @":tmi.twitch.tv ROOMSTATE #";
+    for (NSString *line in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        if (![line hasPrefix:@"@"]) continue;
+        NSRange tagsEnd = [line rangeOfString:@" "];
+        if (tagsEnd.location == NSNotFound) continue;
+        NSString *afterTags = [line substringFromIndex:NSMaxRange(tagsEnd)];
+        if (![afterTags hasPrefix:kCommand]) continue;
+        NSString *roomID = nil;
+        NSString *tags = [line substringWithRange:NSMakeRange(1, tagsEnd.location - 1)];
+        for (NSString *tag in [tags componentsSeparatedByString:@";"])
+            if ([tag hasPrefix:@"room-id="]) { roomID = [tag substringFromIndex:8]; break; }
+        NSString *rest = [afterTags substringFromIndex:kCommand.length];
+        NSString *login = [[rest componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] firstObject];
+        if (roomID.length && login.length) TPKChannelResolverNoteChatRoom(login, roomID);
+    }
+}
+
 @implementation NSObject (TPKRNChatSocket)
 
 - (void)tpk_rnChatWebSocket:(id)webSocket didReceiveMessage:(id)message {
@@ -660,6 +684,8 @@ static void tpk_swizzle_websocket(void) {
         [self tpk_rnChatWebSocket:webSocket didReceiveMessage:replacement];
         return;
     }
+    // Before delivery, so the channel is known for the messages that follow.
+    tpk_noteRoomStateFrame(text);
     [self tpk_rnChatWebSocket:webSocket didReceiveMessage:TPKChatEmotesReceive(webSocket, message)];
     if (!text.length) return;
     TPKAutoClaimObserveFrame(text);
