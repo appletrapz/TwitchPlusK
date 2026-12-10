@@ -25,6 +25,9 @@ FOUNDATION_EXPORT NSNotificationName const TPKChannelResolverDidChangeNotificati
 FOUNDATION_EXPORT void TPKChannelResolverSetup(void);
 FOUNDATION_EXPORT void TPKChannelResolverNoteChatView(UIView *view, BOOL replay, BOOL legacy);
 FOUNDATION_EXPORT void TPKChannelResolverRefreshReplay(void);
+// React Native chat joined a room (IRC ROOMSTATE). Identifies the channel when
+// no player was opened, e.g. an offline channel's chat. Any thread.
+FOUNDATION_EXPORT void TPKChannelResolverNoteChatRoom(NSString *login, NSString *roomID);
 FOUNDATION_EXPORT TPKChannelContext * _Nullable TPKCurrentChannelContext(void);
 FOUNDATION_EXPORT BOOL TPKChannelContextIsCurrent(TPKChannelContext * _Nullable context);
 

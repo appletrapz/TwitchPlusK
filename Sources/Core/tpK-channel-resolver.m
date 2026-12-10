@@ -259,6 +259,31 @@ void TPKChannelResolverRefreshReplay(void) {
     tpk_requestOwner(videoID, headers);
 }
 
+// Each live chat view remembers the room it showed, so coming back to it (for
+// example from an offline channel's chat to the stream you were watching)
+// publishes that room again: Twitch does not resend ROOMSTATE on return.
+// The superview is stored too so a recycled Fabric view does not reuse a stale room.
+static const void *kTPKChatRoomKey = &kTPKChatRoomKey;
+
+static void tpk_rememberRoom(UIView *view, uint32_t channelID, NSString *login) {
+    if (!view || !channelID || !login) return;
+    objc_setAssociatedObject(view, kTPKChatRoomKey,
+        @[@(channelID), login, [NSValue valueWithNonretainedObject:view.superview]],
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void tpk_restoreRoom(UIView *view) {
+    NSArray *room = objc_getAssociatedObject(view, kTPKChatRoomKey);
+    if (room.count != 3 || [room[2] pointerValue] != (__bridge void *)view.superview) return;
+    uint32_t channelID = [room[0] unsignedIntValue];
+    NSString *login = room[1];
+    TPKChannelContext *current = TPKCurrentChannelContext();
+    if (current.mediaKind == TPKChannelMediaKindLive && current.channelID == channelID &&
+        [current.channelName isEqualToString:login]) return;
+    tpk_resolverLog(@"chat view restores id=%u login=%@", channelID, login);
+    tpk_publish(channelID, login, nil);
+}
+
 void TPKChannelResolverNoteChatView(UIView *view, BOOL replay, BOOL legacy) {
     if (!NSThread.isMainThread || !view.window) return;
     TPKChannelResolverSetup();
@@ -279,10 +304,16 @@ void TPKChannelResolverNoteChatView(UIView *view, BOOL replay, BOOL legacy) {
         tpk_clearReplay();
         if (TPKCurrentChannelContext().mediaKind == TPKChannelMediaKindReplay) tpk_publish(0, nil, nil);
     }
+    BOOL boundNow = NO;
     if (s_navigationSelected) {
         if (!s_navigationBound) {
             s_navigationView = view;
             s_navigationBound = YES;
+            boundNow = YES;
+            // This view now shows the channel the navigation opened.
+            TPKChannelContext *opened = TPKCurrentChannelContext();
+            if (opened.mediaKind == TPKChannelMediaKindLive)
+                tpk_rememberRoom(view, opened.channelID, opened.channelName);
         } else if (s_navigationView != view && !s_navigationView.window) {
             s_navigationSelected = NO;
         }
@@ -290,6 +321,39 @@ void TPKChannelResolverNoteChatView(UIView *view, BOOL replay, BOOL legacy) {
     s_liveView = view;
     s_legacyVisible = legacy;
     if (legacy) tpk_confirmLegacy(s_legacyConnection);
+    else if (!boundNow) tpk_restoreRoom(view);
+}
+
+void TPKChannelResolverNoteChatRoom(NSString *name, NSString *roomID) {
+    if (!NSThread.isMainThread) {
+        NSString *nameCopy = [name copy], *roomCopy = [roomID copy];
+        dispatch_async(dispatch_get_main_queue(), ^{ TPKChannelResolverNoteChatRoom(nameCopy, roomCopy); });
+        return;
+    }
+    NSString *login = tpk_login(name);
+    uint32_t channelID = [roomID isKindOfClass:NSString.class] ? TPKResolverParseChannelID(roomID.UTF8String) : 0;
+    if (!channelID || !login) return;
+    TPKChannelContext *current = TPKCurrentChannelContext();
+    if (s_replayView.window || current.mediaKind == TPKChannelMediaKindReplay) {
+        tpk_resolverLog(@"chat room ignored id=%u login=%@ reason=replay", channelID, login);
+        return;
+    }
+    BOOL matches = current.mediaKind == TPKChannelMediaKindLive && current.channelID == channelID &&
+        [current.channelName isEqualToString:login];
+    // A player opened by navigation owns the identity while its chat is the one
+    // on screen (or before its chat view appears): a late or foreign ROOMSTATE
+    // must not replace it.
+    BOOL navigationOwns = s_navigationSelected &&
+        (!s_navigationBound || (s_navigationView.window && s_liveView == s_navigationView));
+    if (!matches && navigationOwns) {
+        tpk_resolverLog(@"chat room ignored id=%u login=%@ reason=player-open current=%u",
+                        channelID, login, current.channelID);
+        return;
+    }
+    if (s_liveView.window) tpk_rememberRoom(s_liveView, channelID, login);
+    if (matches) return;
+    tpk_resolverLog(@"chat room confirms id=%u login=%@ previous=%u", channelID, login, current.channelID);
+    tpk_publish(channelID, login, nil);
 }
 
 static void (*s_open)(id, SEL, id, id, BOOL, long long, long long, BOOL, id, id);
