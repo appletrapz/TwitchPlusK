@@ -280,11 +280,11 @@ static void tpk_oledInstallReactBackgroundHooks(void) {
 
 static void tpk_oledApplyReactBackgrounds(UIView *view) {
     if (!view) return;
-    UIColor *color = objc_getAssociatedObject(view, &kTPKOLEDOriginalReactBackgroundKey)
-        ?: view.backgroundColor;
-    if (tpk_oledReactBackgroundView(view) &&
-        (tpk_oledChatEventCard(view) || tpk_oledBackgroundColorMatches(color, CGFLOAT_MAX))) {
-        tpk_oledSetReactBackgroundColor(view, @selector(setBackgroundColor:), color);
+    if (tpk_oledReactBackgroundView(view)) {
+        UIColor *color = objc_getAssociatedObject(view, &kTPKOLEDOriginalReactBackgroundKey)
+            ?: view.backgroundColor;
+        if (tpk_oledChatEventCard(view) || tpk_oledBackgroundColorMatches(color, CGFLOAT_MAX))
+            tpk_oledSetReactBackgroundColor(view, @selector(setBackgroundColor:), color);
     }
     for (UIView *subview in view.subviews) {
         tpk_oledApplyReactBackgrounds(subview);
@@ -336,9 +336,11 @@ static void tpk_oledViewDidAppear(id self, SEL _cmd, BOOL animated) {
     __weak UIViewController *controller = (UIViewController *)self;
     dispatch_async(dispatch_get_main_queue(), ^{
         UIViewController *strongController = controller;
-        if (!strongController) return;
+        UIView *visibleView = strongController.viewIfLoaded;
+        if (!visibleView.window ||
+            (!tpk_oledApplyEnabled() && ![TPKChatEventAppearance hasCustomBackgrounds])) return;
         tpk_oledInstallReactBackgroundHooks();
-        tpk_oledApplyReactBackgrounds(strongController.view);
+        tpk_oledApplyReactBackgrounds(visibleView);
     });
 }
 
