@@ -97,6 +97,7 @@ void TPKAdblockCheckProxyStatus(
         completionHandler:^(__unused NSData *data,
                             NSURLResponse *response,
                             NSError *error) {
+        [session finishTasksAndInvalidate];
         NSInteger statusCode = [response isKindOfClass:NSHTTPURLResponse.class]
             ? ((NSHTTPURLResponse *)response).statusCode : -1;
         if (statusCode == 200) {
@@ -135,6 +136,7 @@ void TPKAdblockCheckProxyStatus(
             completionHandler:^(__unused NSData *prefixData,
                                 NSURLResponse *prefixResponse,
                                 NSError *prefixError) {
+            [prefixSession finishTasksAndInvalidate];
             NSInteger prefixCode = [prefixResponse isKindOfClass:NSHTTPURLResponse.class]
                 ? ((NSHTTPURLResponse *)prefixResponse).statusCode : -1;
             BOOL functional = prefixCode >= 200 && prefixCode < 300;
@@ -147,6 +149,7 @@ void TPKAdblockCheckProxyStatus(
                                  : TPKAdblockProxyStatusOffline);
         }];
         if (!prefixTask) {
+            [prefixSession invalidateAndCancel];
             TPKAdblockFinishProxyStatusProbe(key, TPKAdblockProxyStatusOffline);
             return;
         }
@@ -154,6 +157,7 @@ void TPKAdblockCheckProxyStatus(
     }];
 
     if (!task) {
+        [session invalidateAndCancel];
         TPKAdblockFinishProxyStatusProbe(key, TPKAdblockProxyStatusOffline);
         return;
     }
