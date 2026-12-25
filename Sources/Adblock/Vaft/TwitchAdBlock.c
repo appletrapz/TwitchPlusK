@@ -684,7 +684,9 @@ static void protocol_complete(id self, id data, id response, id error) {
         if (error || !data || !response || imsg0(response, "statusCode") < 200 ||
             imsg0(response, "statusCode") >= 300) tas_diag_metric(TAS_DIAG_HLS_FAILURE, 1);
     }
-    if (!error && data && response && original_url && is_twitch_hls_url(original_url)) {
+    if (TPKAdblockEnabledFast() && !error && data && response && original_url &&
+        imsg0(response, "statusCode") >= 200 && imsg0(response, "statusCode") < 300 &&
+        imsg0(response, "statusCode") != 206 && is_twitch_hls_url(original_url)) {
         char *text = copy_data_text(data);
         if (text && starts_with(text, "#EXTM3U")) {
             char *processed = process_manifest(original_url, text, false, self, &g_protocol_stopped_key);
@@ -719,7 +721,7 @@ static void protocol_start_loading(id self, SEL command) {
     id original = msg0(self, "request");
     const char *original_url = utf8(msg0(msg0(original, "URL"), "absoluteString"));
 
-    if (original_url && is_cached_ad_segment(original_url)) {
+    if (TPKAdblockEnabledFast() && original_url && is_cached_ad_segment(original_url)) {
         tas_diag_metric(TAS_DIAG_SYNTHETIC_SEGMENT, 1);
         tas_diag_log_url("SYNTHETIC_SEGMENT", original_url, "transport=NSURLProtocol");
         id data = blank_video_data();
@@ -1424,9 +1426,10 @@ static char *load_backup_master(const char *original_master, const char *channel
         return NULL;
     }
     char *master = copy_data_text(master_data);
-    if (!master) {
+    if (!master || !starts_with(master, "#EXTM3U") || !contains(master, "#EXT-X-STREAM-INF:")) {
+        free(master);
         char detail[128];
-        snprintf(detail, sizeof(detail), "player=%s response copy failed", g_player_types[index]);
+        snprintf(detail, sizeof(detail), "player=%s invalid master playlist", g_player_types[index]);
         tas_diag_log("BACKUP_MASTER_FAILURE", detail);
         free(master_url);
         return NULL;
@@ -1476,6 +1479,10 @@ static char *fetch_vaft_variant(const char *original_master, const char *channel
             id variant_response = nil;
             bool loaded = variant_url && fetch_bytes(variant_url, &variant_data, &variant_response);
             char *variant = loaded ? copy_data_text(variant_data) : NULL;
+            if (variant && (!starts_with(variant, "#EXTM3U") || !contains(variant, "#EXTINF:"))) {
+                free(variant);
+                variant = NULL;
+            }
             bool has_ads = !variant || has_ad_markers(variant);
             char candidate_detail[256];
             snprintf(candidate_detail, sizeof(candidate_detail),
@@ -1952,7 +1959,7 @@ static char *process_manifest_impl(const char *url, const char *playlist, bool c
             id backup_response = nil;
             if (fetch_bytes(stream.backup_variant_url, &backup_data, &backup_response)) {
                 char *candidate = copy_data_text(backup_data);
-                if (candidate && !has_ad_markers(candidate)) {
+                if (candidate && starts_with(candidate, "#EXTM3U") && contains(candidate, "#EXTINF:") && !has_ad_markers(candidate)) {
                     selected = candidate;
                     selected_base = strdup(stream.backup_variant_url);
                 } else {
