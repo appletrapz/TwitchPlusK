@@ -3,8 +3,8 @@ name: 🔧 Build Dylib TwitchPlusK
 on:
   workflow_dispatch: {}
   push:
-    branches: [ main ]
-    paths: ['**.m', '**.h', '**.c', 'Makefile']
+    branches: [ main, fix/performance-stability ]
+    paths: ['**.m', '**.mm', '**.h', '**.c', 'Makefile', '.github/workflows/build-dylib.yml']
 
 env:
   THEOS: ${{ github.workspace }}/theos
@@ -218,12 +218,14 @@ jobs:
           compression-level: 0
 
       - name: 📋 Prepare file for Release (fixed name)
+        if: github.ref == 'refs/heads/main'
         run: |
           set -euo pipefail
           cp "$DYLIB_PATH" /tmp/TwitchPlusK.dylib
           echo "✅ Copied to /tmp/TwitchPlusK.dylib ($(du -sh /tmp/TwitchPlusK.dylib | cut -f1))"
 
       - name: 🚀 Publish Dylib Release (fixed URL)
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: dylib-latest
@@ -243,6 +245,10 @@ jobs:
           echo "👉 Right-click 'TwitchPlusK-v${{ github.run_number }}-dylib' → Copy link"
           echo "👉 Paste this link into the 'Build IPA' workflow to inject it"
           echo ""
-          echo "👉 OR use the fixed URL (always the latest build):"
-          echo "   https://github.com/Knoks1111/TwitchPlusK/releases/download/dylib-latest/TwitchPlusK.dylib"
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            echo "👉 OR use the fixed URL (always the latest build):"
+            echo "   https://github.com/Knoks1111/TwitchPlusK/releases/download/dylib-latest/TwitchPlusK.dylib"
+          else
+            echo "Branch validation only; no release was published."
+          fi
           echo "========================================"
