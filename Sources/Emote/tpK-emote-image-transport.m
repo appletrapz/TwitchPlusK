@@ -522,6 +522,7 @@ typedef void (^TPKPreviewCompletion)(UIImage *image);
 
 static NSCache<NSURL *, UIImage *> *PreviewImages;
 static NSMutableSet<NSURLSessionDataTask *> *PreviewTasks;
+static NSMutableDictionary<NSURL *, NSMutableArray *> *PreviewWaiters;
 static _Atomic(NSUInteger) PreviewGeneration;
 
 static dispatch_queue_t PreviewQueue(void) {
@@ -532,6 +533,10 @@ static dispatch_queue_t PreviewQueue(void) {
         PreviewImages = [NSCache new];
         PreviewImages.totalCostLimit = 12 * 1024 * 1024;
         PreviewTasks = [NSMutableSet set];
+        PreviewWaiters = [NSMutableDictionary dictionary];
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            [PreviewImages removeAllObjects];
+        }];
     });
     return queue;
 }
@@ -543,7 +548,7 @@ static UIImage *DecodePreview(NSData *data) {
     NSDictionary *options = @{
         (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
         (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
-        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @256,
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @128,
         (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES,
     };
     CGImageRef frame = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
@@ -566,20 +571,25 @@ void TPKLoadEmotePreview(NSURL *url, TPKPreviewCompletion completion) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
         return;
     }
+    dispatch_queue_t queue = PreviewQueue();
     NSUInteger generation = atomic_load(&PreviewGeneration);
     UIImage *cached = [PreviewImages objectForKey:url];
     if (cached) {
         DeliverPreview(cached, generation, completion);
         return;
     }
-    dispatch_queue_t queue = PreviewQueue();
     dispatch_async(queue, ^{
         NSUInteger activeGeneration = atomic_load(&PreviewGeneration);
+        if (generation != activeGeneration) { DeliverPreview(nil, generation, completion); return; }
         UIImage *hit = [PreviewImages objectForKey:url];
         if (hit) {
             DeliverPreview(hit, activeGeneration, completion);
             return;
         }
+        NSMutableArray *waiters = PreviewWaiters[url];
+        if (waiters) { [waiters addObject:[completion copy]]; return; }
+        waiters = [NSMutableArray arrayWithObject:[completion copy]];
+        PreviewWaiters[url] = waiters;
         __block __weak NSURLSessionDataTask *weakTask;
         NSURLSessionDataTask *task = [TPKEmoteImageSession() dataTaskWithURL:url
             completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
@@ -594,7 +604,10 @@ void TPKLoadEmotePreview(NSURL *url, TPKPreviewCompletion completion) {
                         }
                         NSURLSessionDataTask *completed = weakTask;
                         if (completed) [PreviewTasks removeObject:completed];
-                        DeliverPreview(image, activeGeneration, completion);
+                        if (PreviewWaiters[url] == waiters) {
+                            [PreviewWaiters removeObjectForKey:url];
+                            for (TPKPreviewCompletion callback in waiters) DeliverPreview(image, activeGeneration, callback);
+                        }
                     });
                 });
             }];
@@ -603,7 +616,8 @@ void TPKLoadEmotePreview(NSURL *url, TPKPreviewCompletion completion) {
             [PreviewTasks addObject:task];
             [task resume];
         } else {
-            DeliverPreview(nil, activeGeneration, completion);
+            [PreviewWaiters removeObjectForKey:url];
+            for (TPKPreviewCompletion callback in waiters) DeliverPreview(nil, activeGeneration, callback);
         }
     });
 }
@@ -613,6 +627,10 @@ static void TPKClearEmotePreviews(void) {
         atomic_fetch_add(&PreviewGeneration, 1);
         for (NSURLSessionDataTask *task in PreviewTasks) [task cancel];
         [PreviewTasks removeAllObjects];
+        NSUInteger generation = atomic_load(&PreviewGeneration);
+        for (NSArray *waiters in PreviewWaiters.allValues)
+            for (TPKPreviewCompletion callback in waiters) DeliverPreview(nil, generation, callback);
+        [PreviewWaiters removeAllObjects];
         [PreviewImages removeAllObjects];
     });
 }
