@@ -87,16 +87,28 @@ static void TPKClaimPoints(NSString *claimID, NSString *channelID, NSString *sou
     request.allHTTPHeaderFields = headers;
     [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     request.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-    if (!request.HTTPBody.length) return;
+    if (!request.HTTPBody.length) {
+        @synchronized (kAutoClaimPreference) {
+            if ([s_claimHeaders[@"Authorization"] isEqualToString:headers[@"Authorization"]])
+                [s_seenClaims removeObject:claimID];
+        }
+        return;
+    }
     if (TPKAutoClaimLogsEnabled()) TPKAutoClaimLog([NSString stringWithFormat:@"Bonus detected via %@, sending claim", source]);
     [[NSURLSession.sharedSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        if (!TPKAutoClaimLogsEnabled()) return;
         NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
         id json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         NSDictionary *result = TPKPointsObject([TPKPointsObject(json) objectForKey:@"data"]);
         id errors = TPKPointsObject(json)[@"errors"];
         BOOL failed = error || status < 200 || status >= 300 || ([errors isKindOfClass:NSArray.class] && [errors count]) ||
             !TPKPointsObject(result[@"claimCommunityPoints"]);
+        if (failed) {
+            @synchronized (kAutoClaimPreference) {
+                if ([s_claimHeaders[@"Authorization"] isEqualToString:headers[@"Authorization"]])
+                    [s_seenClaims removeObject:claimID];
+            }
+        }
+        if (!TPKAutoClaimLogsEnabled()) return;
         TPKAutoClaimLog([NSString stringWithFormat:@"Claim %@ (HTTP %ld, error %ld)",
             failed ? @"failed" : @"accepted", (long)status, (long)error.code]);
     }] resume];
