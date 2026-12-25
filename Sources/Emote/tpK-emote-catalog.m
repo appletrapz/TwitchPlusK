@@ -2,6 +2,8 @@
 #import "Emote/tpK-emote-image-transport.h"
 #import "Adblock/Emote/tpK-adblock-emote-proxy.h"
 #import "Core/tpK-core-manager.h"
+#import "Settings/tpK-chat-appearance-config.h"
+#import "Picker/tpK-emote-autocomplete.h"
 #import <math.h>
 #import <stdlib.h>
 
@@ -809,6 +811,8 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
 @property (nonatomic, strong) NSMutableArray<NSString *> *recentChannels;
 @property (nonatomic, strong) NSDate *lastCacheMaintenance;
 @property (nonatomic, copy) NSString *activeChannelID;
+@property (nonatomic, copy) NSString *desiredChannelID;
+@property (nonatomic) BOOL providersNeeded;
 @property (atomic, strong, nullable) TPKEmoteCatalogView *cachedView;
 @property (nonatomic) NSUInteger epoch;
 @property (nonatomic) NSUInteger revision;
@@ -836,7 +840,11 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
         _recentChannels = [NSMutableArray array];
         _favoriteKeys = [NSMutableArray array];
         _favoriteMetadata = [NSMutableDictionary dictionary];
+        _providersNeeded = [self providerFeaturesEnabled];
         [self viewLocked];
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserver:self selector:@selector(providerPreferencesChanged:) name:NSUserDefaultsDidChangeNotification object:nil];
+        [center addObserver:self selector:@selector(providerPreferencesChanged:) name:TPKChatAppearanceConfigDidChangeNotification object:nil];
         dispatch_async(_ioQueue, ^{ [self maintainCachesAndMigrateLegacy]; });
     }
     return self;
@@ -1121,8 +1129,43 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
     }
 }
 
+- (BOOL)providerFeaturesEnabled {
+    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+    NSNumber *native = [prefs objectForKey:@"tpk_native_chat_emotes_enabled"];
+    return (!native || native.boolValue) || TPKEmoteAutocompleteCurrentMode() != TPKEmoteAutocompleteModeOff;
+}
+
+- (void)providerPreferencesChanged:(NSNotification *)note {
+    (void)note;
+    dispatch_async(self.stateQueue, ^{
+        BOOL needed = [self providerFeaturesEnabled];
+        if (needed == self.providersNeeded) return;
+        self.providersNeeded = needed;
+        if (needed) {
+            [self loadGlobalProviders];
+            if (self.desiredChannelID.length) [self loadChannelProvidersForTwitchID:self.desiredChannelID];
+            return;
+        }
+        // Retain cached data, but stop all in-flight provider work.
+        self.epoch++;
+        for (TPKCatalogRequest *request in self.requests.allValues) {
+            [request.task cancel];
+            TPKCatalogScopeEntry *entry = [self scopeEntryLocked:request.provider
+                global:request.global channel:request.global ? nil : request.scope create:NO];
+            if (entry.state == TPKEmoteProviderStateLoading)
+                entry.state = entry.hasData ? TPKEmoteProviderStateLoaded : TPKEmoteProviderStateIdle;
+        }
+        [self.requests removeAllObjects];
+        self.activeChannelID = @"";
+        [self invalidateViewLocked];
+        for (NSNumber *provider in self.providerPriority)
+            [self postUpdate:(TPKEmoteProviderID)provider.integerValue revision:self.revision];
+    });
+}
+
 - (void)loadGlobalProviders {
     dispatch_async(self.stateQueue, ^{
+        if (![self providerFeaturesEnabled]) return;
         for (NSNumber *provider in self.providerPriority)
             [self beginProvider:(TPKEmoteProviderID)provider.integerValue global:YES channel:nil];
     });
@@ -1131,6 +1174,8 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
 - (void)loadChannelProvidersForTwitchID:(NSString *)twitchID {
     if (!twitchID.length) return;
     dispatch_async(self.stateQueue, ^{
+        self.desiredChannelID = twitchID;
+        if (![self providerFeaturesEnabled]) return;
         NSString *oldChannel = self.activeChannelID;
         BOOL changed = ![oldChannel isEqualToString:twitchID];
         if (changed) {
@@ -1152,6 +1197,8 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
 
 - (void)clearActiveChannelScope {
     dispatch_async(self.stateQueue, ^{
+        self.desiredChannelID = nil;
+        if (!self.activeChannelID.length) return;
         [self cancelRequestsForChannel:self.activeChannelID];
         self.activeChannelID = @"";
         [self invalidateViewLocked];
