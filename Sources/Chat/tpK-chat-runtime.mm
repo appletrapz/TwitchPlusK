@@ -169,12 +169,6 @@ static void Start(id self, SEL selector) {
             NativeWarning(@"Metro module resolver unavailable");
             return;
         }
-        if (!known) {
-            // Only the migrated, narrowly guarded adapters run on an unknown bundle.
-            NativeInstallLog(TPKChatEmoteSizeInstall(runtime), @"adaptive emote-size adapter ready", @"adaptive emote-size export unavailable");
-            NativeInstallLog(TPKChatLocalEmotesInstall(runtime), @"adaptive local emotes adapter ready", @"adaptive local emotes export unavailable");
-            return;
-        }
         runtime.global().setProperty(runtime, "__TPKReadPickerSettings", jsi::Function::createFromHostFunction(runtime,
             jsi::PropNameID::forAscii(runtime, "__TPKReadPickerSettings"), 0,
             [](jsi::Runtime &js, const jsi::Value &, const jsi::Value *, size_t) -> jsi::Value {
@@ -236,12 +230,12 @@ static void Start(id self, SEL selector) {
                 });
                 return jsi::Value::undefined();
             }));
-        Evaluate(runtime, TPKNativePickerSectionsScript());
+        NativeInstallLog(Evaluate(runtime, TPKNativePickerSectionsScript()), @"picker adapter ready", @"unsupported picker export");
         NativeInstallLog(TPKChatEmoteSizeInstall(runtime), @"emote-size adapter ready", @"unsupported emote-size export");
         NativeInstallLog(TPKChatLocalEmotesInstall(runtime), @"local emotes adapter ready", @"unsupported local emotes export");
-        NativeInstallLog(TPKNativeFirstChatterInstall(runtime), @"first-chatter adapter ready (native flag)", @"unsupported first-chatter export");
+        if (known) NativeInstallLog(TPKNativeFirstChatterInstall(runtime), @"first-chatter adapter ready (native flag)", @"unsupported first-chatter export");
         NativeInstallLog(TPKNativeDeletedMessagesInstall(runtime), @"deleted-message adapter ready", @"unsupported deleted-message exports");
-        if (TPKSevenTVCosmeticsPaintStyle() != TPKSevenTVPaintStyleOff)
+        if (known && TPKSevenTVCosmeticsPaintStyle() != TPKSevenTVPaintStyleOff)
             NativeInstallLog(TPKSevenTVPaintNamesInstall(runtime), @"7TV paint adapter ready", @"unsupported 7TV paint export");
     });
 }
@@ -318,8 +312,10 @@ void TPKChatRuntimeSetup(void) {
                         for (id object in objects) Enqueue(object, [object, mask](jsi::Runtime &runtime) {
                             BOOL known = [objc_getAssociatedObject(object, &approvedKey) boolValue];
                             if (!known) {
-                                if ([objc_getAssociatedObject(object, &adaptiveKey) boolValue] && (mask & TPKRefreshAppearance))
+                                if ([objc_getAssociatedObject(object, &adaptiveKey) boolValue] && (mask & TPKRefreshAppearance)) {
                                     Evaluate(runtime, "!!(globalThis.__TPKEmoteSize && __TPKEmoteSize.refresh())");
+                                    Evaluate(runtime, "!!(globalThis.__TPKNativeDeleted && __TPKNativeDeleted.refresh())");
+                                }
                                 return;
                             }
                             if (mask & TPKRefreshAppearance) {
