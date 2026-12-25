@@ -227,9 +227,13 @@ static NSURL *tpk_acImageURL(TPKEmoteDescriptor *descriptor) {
     }
     self.keepOpenAfterInsert = NO;
     TPKEmoteAutocompleteMode mode = TPKEmoteAutocompleteCurrentMode();
+    if (mode == TPKEmoteAutocompleteModeOff) {
+        if (tv == self.textView) [self hideWithReason:@"disabled"];
+        return;
+    }
     BOOL chat = tpk_acIsChatTextView(tv);
     if (!chat) return;
-    if (tv.inputView != nil || mode == TPKEmoteAutocompleteModeOff) {
+    if (tv.inputView != nil) {
         [self hideWithReason:@"picker open or disabled"];
         return;
     }
