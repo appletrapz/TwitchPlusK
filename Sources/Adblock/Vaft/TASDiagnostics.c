@@ -398,7 +398,7 @@ static bool register_log_class(void) {
 }
 
 void tas_diagnostics_initialize(void) {
-    TPKVAFTInstallURLTaskObservers();
+    if (diagnostics_enabled()) TPKVAFTInstallURLTaskObservers();
     bool log_registered = register_log_class();
     fprintf(stderr, "[TAS] diagnostics log viewer %s\n",
             log_registered ? "registered" : "unavailable");
@@ -413,6 +413,7 @@ bool tas_diagnostics_logging_enabled(void) {
 void tas_diagnostics_set_logging_enabled(bool enabled) {
     set_diagnostics_enabled(enabled);
     if (enabled) {
+        TPKVAFTInstallURLTaskObservers();
         tas_diag_log("LOGGING_ENABLED", "Diagnostic logging enabled from Twitch settings");
     }
 }
@@ -755,6 +756,8 @@ void tas_diag_observe_task(id object) {
 }
 
 static void TPKVAFTInstallURLTaskObservers(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
     Class cls = NSURLSession.class;
     SEL plain = @selector(dataTaskWithURL:);
     Method method = class_getInstanceMethod(cls, plain);
@@ -780,6 +783,7 @@ static void TPKVAFTInstallURLTaskObservers(void) {
         });
         method_setImplementation(method, replacement);
     }
+    });
 }
 
 void tas_diag_observe_delegate(id delegate) {
