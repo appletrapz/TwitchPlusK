@@ -809,7 +809,7 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
 @property (nonatomic, strong) NSMutableArray<NSString *> *recentChannels;
 @property (nonatomic, strong) NSDate *lastCacheMaintenance;
 @property (nonatomic, copy) NSString *activeChannelID;
-@property (nonatomic, strong, nullable) TPKEmoteCatalogView *cachedView;
+@property (atomic, strong, nullable) TPKEmoteCatalogView *cachedView;
 @property (nonatomic) NSUInteger epoch;
 @property (nonatomic) NSUInteger revision;
 @property (nonatomic) BOOL favoritesLoaded;
@@ -836,6 +836,7 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
         _recentChannels = [NSMutableArray array];
         _favoriteKeys = [NSMutableArray array];
         _favoriteMetadata = [NSMutableDictionary dictionary];
+        [self viewLocked];
         dispatch_async(_ioQueue, ^{ [self maintainCachesAndMigrateLegacy]; });
     }
     return self;
@@ -851,14 +852,15 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
 }
 
 - (NSUInteger)catalogRevision {
-    __block NSUInteger value;
-    dispatch_sync(self.stateQueue, ^{ value = self.revision; });
-    return value;
+    return self.view.revision;
 }
 
 - (void)invalidateViewLocked {
-    self.cachedView = nil;
     self.revision++;
+    // Build on the state queue and publish a complete immutable snapshot atomically.
+    self.cachedView = [[TPKEmoteCatalogView alloc] initWithRevision:self.revision
+        activeChannel:self.activeChannelID channelScopes:self.channelScopes
+        globalScopes:self.globalScopes priority:self.providerPriority];
 }
 
 - (TPKEmoteCatalogView *)viewLocked {
@@ -871,9 +873,7 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
 }
 
 - (TPKEmoteCatalogView *)view {
-    __block TPKEmoteCatalogView *value;
-    dispatch_sync(self.stateQueue, ^{ value = [self viewLocked]; });
-    return value;
+    return self.cachedView;
 }
 
 - (NSArray<TPKEmoteDescriptor *> *)allEmotesForProvider:(TPKEmoteProviderID)provider {
@@ -1136,13 +1136,15 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
         if (changed) {
             [self cancelRequestsForChannel:oldChannel];
             self.activeChannelID = [twitchID copy];
-            [self invalidateViewLocked];
-            for (NSNumber *provider in self.providerPriority)
-                [self postUpdate:(TPKEmoteProviderID)provider.integerValue revision:self.revision];
         }
         [self.recentChannels removeObject:twitchID];
         [self.recentChannels insertObject:twitchID atIndex:0];
         [self evictOldChannelsLocked];
+        if (changed) {
+            [self invalidateViewLocked];
+            for (NSNumber *provider in self.providerPriority)
+                [self postUpdate:(TPKEmoteProviderID)provider.integerValue revision:self.revision];
+        }
         for (NSNumber *provider in self.providerPriority)
             [self beginProvider:(TPKEmoteProviderID)provider.integerValue global:NO channel:twitchID];
     });
