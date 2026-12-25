@@ -149,6 +149,10 @@ static UIColor *tpk_acColor(uint32_t rgb) {
             [list addObject:d];
         }
     }
+    [list sortUsingComparator:^NSComparisonResult(TPKEmoteDescriptor *a, TPKEmoteDescriptor *b) {
+        if (a.name.length != b.name.length) return a.name.length < b.name.length ? NSOrderedAscending : NSOrderedDescending;
+        return [a.name caseInsensitiveCompare:b.name];
+    }];
     if (list.count > 0) self.allEmotes = list;
     return list;
 }
@@ -278,17 +282,16 @@ static NSURL *tpk_acImageURL(TPKEmoteDescriptor *descriptor) {
     for (TPKEmoteDescriptor *d in [self _emotes]) {
         NSRange r = [d.name rangeOfString:query options:NSCaseInsensitiveSearch];
         if (r.location == NSNotFound) continue;
-        if (r.location == 0) [prefix addObject:d]; else [contains addObject:d];
+        if (r.location == 0) {
+            [prefix addObject:d];
+            if (prefix.count == kTPKAutocompleteMaxResults) break;
+        } else if (contains.count < kTPKAutocompleteMaxResults) {
+            [contains addObject:d];
+        }
     }
-    NSComparator byLength = ^NSComparisonResult(TPKEmoteDescriptor *a, TPKEmoteDescriptor *b) {
-        if (a.name.length != b.name.length) return a.name.length < b.name.length ? NSOrderedAscending : NSOrderedDescending;
-        return [a.name caseInsensitiveCompare:b.name];
-    };
-    [prefix sortUsingComparator:byLength];
-    [contains sortUsingComparator:byLength];
-    [prefix addObjectsFromArray:contains];
-    if (prefix.count > kTPKAutocompleteMaxResults) {
-        return [prefix subarrayWithRange:NSMakeRange(0, kTPKAutocompleteMaxResults)];
+    NSUInteger remaining = kTPKAutocompleteMaxResults - prefix.count;
+    if (remaining && contains.count) {
+        [prefix addObjectsFromArray:[contains subarrayWithRange:NSMakeRange(0, MIN(remaining, contains.count))]];
     }
     return prefix;
 }
