@@ -199,7 +199,19 @@ static void tpk_updateLandscape(BOOL animated, double duration) {
 
 static void tpk_videoLayoutSubviews(UIView *self, SEL _cmd) {
     ((void (*)(id, SEL))s_tpkOrigVideoLayout)(self, _cmd);
-    tpk_updateLandscape(NO, 0);
+    // Avoid a full window traversal for detached views or ordinary portrait layout.
+    UIWindow *window = self.window;
+    if (!s_tpkAdjustedVideo &&
+        (!window || window.bounds.size.width <= window.bounds.size.height || !TPKFullWidthPagesEnabled())) return;
+
+    // Several player views may lay out during the same main-queue turn.
+    static BOOL updatePending = NO;
+    if (updatePending) return;
+    updatePending = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        updatePending = NO;
+        tpk_updateLandscape(NO, 0);
+    });
 }
 
 static void tpk_hookVideoClass(Class cls) {
