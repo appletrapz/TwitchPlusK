@@ -275,7 +275,8 @@ static CGRect tpk_clampStatsFrame(CGRect frame, CGRect bounds) {
         [self setOpen:NO];
         return;
     }
-    if (!tpk_playerViewIsVisible(host)) return;
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive ||
+        self.hidden || !tpk_playerViewIsVisible(host)) return;
     id player = tpk_playerActivePlayerForView(host);
     if (player && player != _lastPlayer) {
         _lastPlayer = player;
@@ -509,7 +510,8 @@ static void tpk_registerHitTarget(UIView *view, UIButton *button, BOOL registere
         [self stopTimer];
         return;
     }
-    if (!_delay || !tpk_playerViewIsVisible(view)) return;
+    if (!_delay || UIApplication.sharedApplication.applicationState != UIApplicationStateActive ||
+        !tpk_playerViewIsVisible(view)) return;
     id player = tpk_playerActivePlayerForView(view);
     if (player && _lastPlayer != player) {
         _lastPlayer = player;
