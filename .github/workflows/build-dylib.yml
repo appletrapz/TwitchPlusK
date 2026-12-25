@@ -3,7 +3,7 @@ name: 🔧 Build Dylib TwitchPlusK
 on:
   workflow_dispatch: {}
   push:
-    branches: [ main, fix/performance-stability ]
+    branches: [ main, fix/performance-stability, feature/adaptive-compatibility ]
     paths: ['**.m', '**.mm', '**.h', '**.c', 'Makefile', '.github/workflows/build-dylib.yml']
 
 env:
