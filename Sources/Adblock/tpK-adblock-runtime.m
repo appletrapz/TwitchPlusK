@@ -221,14 +221,22 @@ void TPKAdblockHideAdFreeUpsellIfNeeded(UIView *root) {
             NSURL *rewritten = TPKAdblockRewriteURLThroughProxy(URL, proxyURL);
             if ([rewritten isEqual:URL]) continue;
             NSString *authorization = TPKAdblockBasicAuthHeader(proxyURL);
-            if (authorization.length) {
+            // AVURLAsset has its own request-header path. Do not carry Twitch
+            // credentials into the proxy's origin, including differently cased keys.
+            id originalHeaders = options[@"AVURLAssetHTTPHeaderFieldsKey"];
+            if (authorization.length || [originalHeaders isKindOfClass:NSDictionary.class]) {
                 NSMutableDictionary *newOptions = options.mutableCopy
                     ?: [NSMutableDictionary dictionary];
-                NSMutableDictionary *headers =
-                    [newOptions[@"AVURLAssetHTTPHeaderFieldsKey"] mutableCopy]
-                    ?: [NSMutableDictionary dictionary];
-                headers[@"Authorization"] = authorization;
-                newOptions[@"AVURLAssetHTTPHeaderFieldsKey"] = headers;
+                NSMutableDictionary *headers = [originalHeaders isKindOfClass:NSDictionary.class]
+                    ? [originalHeaders mutableCopy] : [NSMutableDictionary dictionary];
+                for (id key in headers.allKeys) {
+                    if ([key isKindOfClass:NSString.class] &&
+                        ([key caseInsensitiveCompare:@"Authorization"] == NSOrderedSame ||
+                         [key caseInsensitiveCompare:@"Cookie"] == NSOrderedSame))
+                        [headers removeObjectForKey:key];
+                }
+                if (authorization.length) headers[@"Authorization"] = authorization;
+                newOptions[@"AVURLAssetHTTPHeaderFieldsKey"] = headers.copy;
                 options = newOptions.copy;
             }
             return [self tpk_adblock_initWithURL:rewritten options:options];
