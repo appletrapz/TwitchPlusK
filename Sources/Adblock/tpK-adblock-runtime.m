@@ -324,7 +324,7 @@ static void TPKAdblockClearFollowingAds(id object) {
 
 - (instancetype)tpk_adblock_initWithGraphQL:(id)graphQL themeManager:(id)themeManager {
     id object = [self tpk_adblock_initWithGraphQL:graphQL themeManager:themeManager];
-    if (!TPKAdblockActiveMethodUsesProxy() || !TPKAdblockEnabledFast()) TPKAdblockClearFollowingAds(object);
+    if (TPKAdblockActiveMethodUsesProxy() && TPKAdblockEnabledFast()) TPKAdblockClearFollowingAds(object);
     return object;
 }
 
@@ -332,7 +332,7 @@ static void TPKAdblockClearFollowingAds(id object) {
                                 urlController:(id)urlController {
     id object = [self tpk_adblock_initWithGraphQL:graphQL themeManager:themeManager
                                      urlController:urlController];
-    if (!TPKAdblockActiveMethodUsesProxy() || !TPKAdblockEnabledFast()) TPKAdblockClearFollowingAds(object);
+    if (TPKAdblockActiveMethodUsesProxy() && TPKAdblockEnabledFast()) TPKAdblockClearFollowingAds(object);
     return object;
 }
 
@@ -340,7 +340,7 @@ static void TPKAdblockClearFollowingAds(id object) {
                                 urlController:(id)urlController isInitialTab:(BOOL)isInitialTab {
     id object = [self tpk_adblock_initWithGraphQL:graphQL themeManager:themeManager
         urlController:urlController isInitialTab:isInitialTab];
-    if (!TPKAdblockActiveMethodUsesProxy() || !TPKAdblockEnabledFast()) TPKAdblockClearFollowingAds(object);
+    if (TPKAdblockActiveMethodUsesProxy() && TPKAdblockEnabledFast()) TPKAdblockClearFollowingAds(object);
     return object;
 }
 
