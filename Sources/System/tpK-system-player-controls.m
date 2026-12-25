@@ -3,6 +3,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <math.h>
+#include <string.h>
 
 #import "System/tpK-system-home-features.h"
 #import "System/tpK-system-player-controls.h"
@@ -19,7 +20,7 @@ static NSHashTable<UIView *> *tpk_controlsViews;
 
 static Class tpk_legacyControlsClass(void) {
     static Class cls;
-    if (!cls) cls = NSClassFromString(@"Twitch.TheaterPlayerControlsView");
+    if (!cls) cls = NSClassFromString(@"Twitch.TheaterPlayerControlsView") ?: NSClassFromString(@"_TtC6Twitch25TheaterPlayerControlsView");
     return cls;
 }
 
@@ -74,8 +75,17 @@ static BOOL tpk_playerViewIsVisible(UIView *view) {
     return YES;
 }
 
+// The following IVS encodings were extracted from AmazonIVSPlayer.framework
+// in the supplied Twitch 32.5 IPA. Reject changed native contracts.
+static BOOL tpk_playerCanCall(id object, SEL selector, const char *encoding) {
+    Method method = object ? class_getInstanceMethod(object_getClass(object), selector) : NULL;
+    const char *types = method ? method_getTypeEncoding(method) : NULL;
+    return types && strcmp(types, encoding) == 0;
+}
+
 static id tpk_playerObject(id object, SEL selector) {
-    return [object respondsToSelector:selector] ? ((id (*)(id, SEL))objc_msgSend)(object, selector) : nil;
+    return tpk_playerCanCall(object, selector, "@16@0:8")
+        ? ((id (*)(id, SEL))objc_msgSend)(object, selector) : nil;
 }
 
 static UIView *tpk_findPlayerVideoView(UIView *view, BOOL forGesture, id *resolvedPlayer) {
@@ -125,15 +135,16 @@ static BOOL tpk_reloadPlayerToLive(id player) {
     }
     if (!media) return NO;
     id configuration = tpk_playerObject(player, @selector(configuration));
-    BOOL useConfiguration = configuration && [player respondsToSelector:loadConfigured];
-    if (!useConfiguration && ![player respondsToSelector:load]) return NO;
+    BOOL useConfiguration = configuration && tpk_playerCanCall(player, loadConfigured, "v32@0:8@16@24");
+    if (!useConfiguration && !tpk_playerCanCall(player, load, "v24@0:8@16")) return NO;
+    if (!tpk_playerCanCall(player, @selector(setRebufferToLive:), "v20@0:8B16")) return NO;
 
     ((void (*)(id, SEL, BOOL))objc_msgSend)(player, @selector(setRebufferToLive:), YES);
     if (useConfiguration)
         ((void (*)(id, SEL, id, id))objc_msgSend)(player, loadConfigured, media, configuration);
     else
         ((void (*)(id, SEL, id))objc_msgSend)(player, load, media);
-    if ([player respondsToSelector:@selector(play)])
+    if (tpk_playerCanCall(player, @selector(play), "v16@0:8"))
         ((void (*)(id, SEL))objc_msgSend)(player, @selector(play));
     return YES;
 }
@@ -149,7 +160,7 @@ BOOL tpk_playerStatsEnabled(void) {
 static NSString *const kTPKMissingStat = @"—";
 
 static double tpk_playerSeconds(id player, SEL selector) {
-    if (![player respondsToSelector:selector]) return NAN;
+    if (!tpk_playerCanCall(player, selector, "{?=qiIq}16@0:8")) return NAN;
     CMTime time = ((CMTime (*)(id, SEL))objc_msgSend)(player, selector);
     double seconds = CMTimeGetSeconds(time);
     return CMTIME_IS_NUMERIC(time) && isfinite(seconds) && seconds >= 0 ? seconds : NAN;
@@ -160,11 +171,11 @@ static NSString *tpk_secondsText(double seconds) {
 }
 
 static long long tpk_playerInteger(id object, SEL selector) {
-    return [object respondsToSelector:selector] ? ((long long (*)(id, SEL))objc_msgSend)(object, selector) : 0;
+    return tpk_playerCanCall(object, selector, "q16@0:8") ? ((long long (*)(id, SEL))objc_msgSend)(object, selector) : 0;
 }
 
 static float tpk_playerFloat(id object, SEL selector) {
-    return [object respondsToSelector:selector] ? ((float (*)(id, SEL))objc_msgSend)(object, selector) : 0;
+    return tpk_playerCanCall(object, selector, "f16@0:8") ? ((float (*)(id, SEL))objc_msgSend)(object, selector) : 0;
 }
 
 static NSString *tpk_bitrateText(long long bitrate) {
@@ -295,7 +306,7 @@ static CGRect tpk_clampStatsFrame(CGRect frame, CGRect bounds) {
     }
 
     id quality = tpk_playerObject(player, @selector(quality));
-    CGSize size = [player respondsToSelector:@selector(videoSize)]
+    CGSize size = tpk_playerCanCall(player, @selector(videoSize), "{CGSize=dd}16@0:8")
         ? ((CGSize (*)(id, SEL))objc_msgSend)(player, @selector(videoSize)) : CGSizeZero;
     long long width = tpk_playerInteger(quality, @selector(width));
     long long height = tpk_playerInteger(quality, @selector(height));
@@ -306,7 +317,7 @@ static CGRect tpk_clampStatsFrame(CGRect frame, CGRect bounds) {
     float fps = tpk_playerFloat(quality, @selector(framerate));
     SEL lowLatencySelector = [player respondsToSelector:@selector(liveLowLatency)]
         ? @selector(liveLowLatency) : @selector(isLiveLowLatency);
-    BOOL lowLatency = [player respondsToSelector:lowLatencySelector] &&
+    BOOL lowLatency = tpk_playerCanCall(player, lowLatencySelector, "B16@0:8") &&
         ((BOOL (*)(id, SEL))objc_msgSend)(player, lowLatencySelector);
     NSString *name = tpk_playerObject(quality, @selector(name));
     if (![name isKindOfClass:NSString.class] || !name.length) name = kTPKMissingStat;
@@ -441,7 +452,7 @@ static UIStackView *tpk_toolsStack(TPKPlayerControlsState *state, UIView **ancho
 
 static void tpk_registerHitTarget(UIView *view, UIButton *button, BOOL registered) {
     SEL setter = @selector(setAllButtons:);
-    if (![view respondsToSelector:setter]) return;
+    if (!tpk_playerCanCall(view, setter, "v24@0:8@16")) return;
     NSArray *current = tpk_legacyOutlet(view, @selector(allButtons));
     if (![current isKindOfClass:NSArray.class] || [current containsObject:button] == registered) return;
     NSMutableArray *buttons = [current mutableCopy];
@@ -767,6 +778,8 @@ static BOOL tpk_playerInstallReactHook(Class cls, SEL selector,
     if (*original) return YES;
     Method method = class_getInstanceMethod(cls, selector);
     if (!method) return NO;
+    const char *expected = (selector == NSSelectorFromString(@"mountChildComponentView:index:") || selector == NSSelectorFromString(@"unmountChildComponentView:index:")) ? "v32@0:8@16q24" : "v16@0:8";
+    if (!method_getTypeEncoding(method) || strcmp(method_getTypeEncoding(method), expected) != 0) return NO;
     class_addMethod(cls, selector, method_getImplementation(method), method_getTypeEncoding(method));
     method = class_getInstanceMethod(cls, selector);
     *original = method_setImplementation(method, replacement);
