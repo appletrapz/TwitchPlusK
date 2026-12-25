@@ -34,7 +34,7 @@ void TPKNativeSetEmoteHeight(CGFloat height) {
     [NSNotificationCenter.defaultCenter postNotificationName:TPKChatAppearanceConfigDidChangeNotification object:nil];
 }
 
-static char approvedKey, adaptiveKey, invalidKey;
+static char approvedKey, invalidKey;
 static NSHashTable *runtimes;
 static BOOL refreshPending;
 static NSUInteger pendingRefreshMask;
@@ -109,51 +109,6 @@ static BOOL Approved(id source) {
     return [hash isEqualToString:@"c99ea2d76d2ffd1699c551dc67f735a076416bdbac3625b2df995f047aade4f9"];
 }
 
-// Read only already-initialized module exports. Never execute unknown factories
-// or guess module numbers on an unfamiliar bundle. Ambiguous matches fail closed.
-static const char *moduleDiscovery = R"TPKDISCOVERY(
-(function () {
-  if (typeof globalThis.__TPKFindModule === 'function') return true;
-  const metro = globalThis.__r;
-  if (typeof metro !== 'function' ||
-      (globalThis.__TPKKnownBundle !== true && typeof metro.getModules !== 'function')) return false;
-  const cache = new Map();
-  function find(key, knownId, match) {
-    if (cache.has(key)) {
-      const previous = cache.get(key);
-      try { if (match(previous)) return previous; } catch (_) {}
-      cache.delete(key);
-    }
-    if (globalThis.__TPKKnownBundle === true) {
-      try {
-        const known = metro(knownId);
-        if (known && match(known)) { cache.set(key, known); return known; }
-      } catch (_) {}
-      return null;
-    }
-    if (typeof metro.getModules !== 'function') return null;
-    let modules;
-    try { modules = metro.getModules(); } catch (_) { return null; }
-    if (!(modules instanceof Map)) return null;
-    let found = null, inspected = 0;
-    for (const record of modules.values()) {
-      if (++inspected > 20000) return null;
-      try {
-        if (!record || record.isInitialized !== true || record.hasError) continue;
-        const candidate = record.publicModule?.exports;
-        if (!candidate || !match(candidate)) continue;
-        if (found && found !== candidate) return null;
-        found = candidate;
-      } catch (_) {}
-    }
-    if (found) cache.set(key, found);
-    return found;
-  }
-  Object.defineProperty(globalThis, '__TPKFindModule', {value: find, configurable: true});
-  return true;
-})()
-)TPKDISCOVERY";
-
 static void Start(id self, SEL selector) {
     originalStart(self, selector);
     @synchronized(runtimes) { [runtimes addObject:self]; }
@@ -163,11 +118,6 @@ static void Start(id self, SEL selector) {
         if (!object) return;
         BOOL known = [objc_getAssociatedObject(object, &approvedKey) boolValue];
         if (!known) return;
-        runtime.global().setProperty(runtime, "__TPKKnownBundle", jsi::Value(known == YES));
-        if (!Evaluate(runtime, moduleDiscovery)) {
-            NativeWarning(@"Metro module resolver unavailable");
-            return;
-        }
         runtime.global().setProperty(runtime, "__TPKReadPickerSettings", jsi::Function::createFromHostFunction(runtime,
             jsi::PropNameID::forAscii(runtime, "__TPKReadPickerSettings"), 0,
             [](jsi::Runtime &js, const jsi::Value &, const jsi::Value *, size_t) -> jsi::Value {
@@ -243,7 +193,6 @@ static void Load(id self, SEL selector, id source) {
     BOOL approved = Approved(source);
     objc_setAssociatedObject(self, &approvedKey, @(approved), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     // Only Twitch 32.5's exact bundle has been checked. Module shape alone is not proof of behaviour.
-    objc_setAssociatedObject(self, &adaptiveKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (!approved) NativeWarning(@"unverified bundle; JavaScript adapters remain inactive");
     originalLoad(self, selector, source);
 }
@@ -312,13 +261,7 @@ void TPKChatRuntimeSetup(void) {
                         @synchronized(runtimes) { objects = runtimes.allObjects; }
                         for (id object in objects) Enqueue(object, [object, mask](jsi::Runtime &runtime) {
                             BOOL known = [objc_getAssociatedObject(object, &approvedKey) boolValue];
-                            if (!known) {
-                                if ([objc_getAssociatedObject(object, &adaptiveKey) boolValue] && (mask & TPKRefreshAppearance)) {
-                                    Evaluate(runtime, "!!(globalThis.__TPKEmoteSize && __TPKEmoteSize.refresh())");
-                                    Evaluate(runtime, "!!(globalThis.__TPKNativeDeleted && __TPKNativeDeleted.refresh())");
-                                }
-                                return;
-                            }
+                            if (!known) return;
                             if (mask & TPKRefreshAppearance) {
                                 Evaluate(runtime, "!!(globalThis.__TPKEmoteSize && __TPKEmoteSize.refresh())");
                                 Evaluate(runtime, "!!(globalThis.__TPKNativeFirstChatter && __TPKNativeFirstChatter.refresh())");
