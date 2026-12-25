@@ -2223,9 +2223,14 @@ static TPKSettingsPage *TPKNewSettingsAdblock(void) {
     NSURL *url = urls.firstObject;
     TPKSettingsPage *page = self.page;
     if (!url || !page) return;
-    NSData *data = [NSData dataWithContentsOfURL:url];
-    if (data) self.consume(page, data);
-    else TPKSettingAlert(page, L(@"alert_error_title"), L(@"error_cant_read_file"));
+    void (^consume)(TPKSettingsPage *, NSData *) = self.consume;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSData *data = [NSData dataWithContentsOfURL:url];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (data) consume(page, data);
+            else TPKSettingAlert(page, L(@"alert_error_title"), L(@"error_cant_read_file"));
+        });
+    });
 }
 @end
 
