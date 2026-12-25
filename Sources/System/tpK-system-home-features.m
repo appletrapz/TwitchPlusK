@@ -26,7 +26,7 @@ static NSUserDefaults *TPKHomeFeatureDefaults(void) {
 
 void tpk_registerHomeFeatureDefaults(void) {
     [TPKHomeFeatureDefaults() registerDefaults:@{
-        TPKKeepLiveFeedPlayingKey: @YES,
+        TPKKeepLiveFeedPlayingKey: @NO,
         TPKHideFollowedRecapsKey: @NO,
     }];
 }
