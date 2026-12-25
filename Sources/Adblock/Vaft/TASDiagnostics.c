@@ -15,6 +15,7 @@
 #include <dispatch/dispatch.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -48,7 +49,9 @@ extern id objc_retain(id object);
 extern void objc_release(id object);
 
 static pthread_mutex_t g_diag_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t g_metrics[TAS_DIAG_METRIC_COUNT];
+static atomic_uint_fast64_t g_metrics[TAS_DIAG_METRIC_COUNT];
+static atomic_uint g_pending_log_lines;
+static atomic_uint_fast64_t g_log_epoch;
 static uint64_t g_logged_events;
 static id g_diagnostics_path;
 static Class g_log_class;
@@ -147,9 +150,7 @@ static id diagnostics_path_locked(void) {
 
 void tas_diag_metric(TASDiagnosticMetric metric, uint64_t amount) {
     if (metric < 0 || metric >= TAS_DIAG_METRIC_COUNT) return;
-    pthread_mutex_lock(&g_diag_lock);
-    g_metrics[metric] += amount;
-    pthread_mutex_unlock(&g_diag_lock);
+    atomic_fetch_add_explicit(&g_metrics[metric], amount, memory_order_relaxed);
 }
 
 static void append_log_line_locked(const char *line) {
@@ -178,7 +179,6 @@ static void append_log_line_locked(const char *line) {
         vmsg1(handle, "writeData:", data_from_bytes(rotated, strlen(rotated)));
     }
     vmsg1(handle, "writeData:", data_from_bytes(line, strlen(line)));
-    msg0(handle, "synchronizeFile");
     msg0(handle, "closeFile");
 }
 
@@ -187,10 +187,37 @@ void tas_diag_log(const char *event, const char *detail) {
     char line[2048];
     snprintf(line, sizeof(line), "[%lld] %s%s%s\n", (long long)time(NULL),
              event ? event : "EVENT", detail && detail[0] ? " " : "", detail ? detail : "");
-    pthread_mutex_lock(&g_diag_lock);
-    g_logged_events++;
-    append_log_line_locked(line);
-    pthread_mutex_unlock(&g_diag_lock);
+    // Keep disk I/O off the playback thread and bound the queue under heavy tracing.
+    if (atomic_fetch_add_explicit(&g_pending_log_lines, 1, memory_order_relaxed) >= 256) {
+        atomic_fetch_sub_explicit(&g_pending_log_lines, 1, memory_order_relaxed);
+        return;
+    }
+    char *copy = strdup(line);
+    if (!copy) {
+        atomic_fetch_sub_explicit(&g_pending_log_lines, 1, memory_order_relaxed);
+        return;
+    }
+    uint64_t epoch = atomic_load_explicit(&g_log_epoch, memory_order_relaxed);
+    static dispatch_queue_t writer;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ writer = dispatch_queue_create("dev.tas.diagnostic-writer", DISPATCH_QUEUE_SERIAL); });
+    dispatch_async(writer, ^{
+        @autoreleasepool {
+            pthread_mutex_lock(&g_diag_lock);
+            @try {
+                if (epoch == atomic_load_explicit(&g_log_epoch, memory_order_relaxed)) {
+                    append_log_line_locked(copy);
+                    g_logged_events++;
+                }
+            } @catch (__unused NSException *exception) {
+                // Logging must never crash playback if storage becomes unavailable.
+            } @finally {
+                pthread_mutex_unlock(&g_diag_lock);
+            }
+            free(copy);
+            atomic_fetch_sub_explicit(&g_pending_log_lines, 1, memory_order_relaxed);
+        }
+    });
 }
 
 void tas_diag_log_url(const char *event, const char *url, const char *detail) {
@@ -213,7 +240,8 @@ static id diagnostic_report_create(void) {
     uint64_t events;
     id log_data;
     pthread_mutex_lock(&g_diag_lock);
-    memcpy(metrics, g_metrics, sizeof(metrics));
+    for (size_t i = 0; i < TAS_DIAG_METRIC_COUNT; ++i)
+        metrics[i] = atomic_load_explicit(&g_metrics[i], memory_order_relaxed);
     events = g_logged_events;
     log_data = objc_retain(diagnostic_log_data_locked());
     pthread_mutex_unlock(&g_diag_lock);
@@ -290,6 +318,7 @@ static id diagnostic_report_create(void) {
 
 static void clear_diagnostic_log(void) {
     pthread_mutex_lock(&g_diag_lock);
+    atomic_fetch_add_explicit(&g_log_epoch, 1, memory_order_relaxed);
     id path = diagnostics_path_locked();
     if (path) {
         ((BOOL (*)(id, SEL, id, BOOL))objc_msgSend)(
