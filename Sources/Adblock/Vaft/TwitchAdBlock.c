@@ -160,6 +160,7 @@ static size_t g_next_ad_segment;
 
 static char g_association_key;
 static char g_protocol_task_key, g_protocol_stopped_key, g_protocol_completed_key;
+static char g_loader_task_key, g_loader_cancelled_key, g_loader_finished_key;
 static id g_protocol_session;
 static IMP g_original_asset_init;
 static IMP g_original_default_configuration;
@@ -1880,34 +1881,31 @@ static char *process_manifest(const char *url, const char *playlist, bool custom
     return rewritten;
 }
 
-static BOOL loader_handle(id self, SEL command, id loading_request) {
-    (void)self;
-    (void)command;
-    id request = msg0(loading_request, "request");
-    id original_url = msg0(request, "URL");
-    const char *custom_url = utf8(msg0(original_url, "absoluteString"));
-    if (!custom_url) return NO;
-    char *url = https_scheme_url(custom_url);
-    if (is_twitch_hls_url(url)) {
-        tas_diag_metric(TAS_DIAG_HLS_INTERCEPTED, 1);
-        tas_diag_log_url("HLS_REQUEST", url, "transport=AVAssetResourceLoader");
-    }
-    id network_request = msg0(request, "mutableCopy");
-    vmsg1(network_request, "setURL:", nsurl(url));
-    vmsg2(network_request, "setValue:forHTTPHeaderField:", nsstr("1"), nsstr(TAS_INTERNAL_HEADER));
+// Bound playlist processing separately from the URLSession callback queue.
+static id manifest_worker_queue(void) {
+    static id queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = msg0((id)objc_getClass("NSOperationQueue"), "new");
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(
+            queue, sel_registerName("setMaxConcurrentOperationCount:"), 2);
+        vmsg1(queue, "setName:", nsstr("dev.tas.manifest-processing"));
+    });
+    return queue;
+}
 
-    id response = nil;
-    id error = nil;
-    bool is_synthetic = is_cached_ad_segment(url);
-    id data = nil;
-    if (is_synthetic) {
-        tas_diag_metric(TAS_DIAG_SYNTHETIC_SEGMENT, 1);
-        tas_diag_log_url("SYNTHETIC_SEGMENT", url, "transport=AVAssetResourceLoader");
-        data = blank_video_data();
-        response = http_response(url, 200, "video/mp4", data_length(data), nil);
-    } else {
-        data = synchronous_request(network_request, &response, &error);
-    }
+static bool loader_stopped(id loading_request) {
+    return objc_getAssociatedObject(loading_request, &g_loader_cancelled_key) ||
+           objc_getAssociatedObject(loading_request, &g_loader_finished_key);
+}
+
+static void loader_complete(id loading_request, const char *url, id data, id response, id error) {
+    objc_sync_enter(loading_request);
+    bool stopped = loader_stopped(loading_request);
+    objc_setAssociatedObject(loading_request, &g_loader_task_key, nil, 1);
+    objc_sync_exit(loading_request);
+    if (stopped) return;
+
     if (error || !data || !response) {
         tas_diag_metric(TAS_DIAG_HLS_FAILURE, 1);
         char detail[192];
@@ -1915,10 +1913,16 @@ static BOOL loader_handle(id self, SEL command, id loading_request) {
                  response ? (long)imsg0(response, "statusCode") : 0L,
                  data ? "yes" : "no", error ? "yes" : "no");
         tas_diag_log_url("HLS_FAILURE", url, detail);
-        vmsg1(loading_request, "finishLoadingWithError:", error);
-        objc_release(network_request);
-        free(url);
-        return YES;
+        if (!error) error = ((id (*)(id, SEL, id, NSInteger, id))objc_msgSend)(
+            (id)objc_getClass("NSError"), sel_registerName("errorWithDomain:code:userInfo:"),
+            nsstr("NSURLErrorDomain"), -1, nil);
+        objc_sync_enter(loading_request);
+        if (!loader_stopped(loading_request)) {
+            objc_setAssociatedObject(loading_request, &g_loader_finished_key, nsstr("finished"), 1);
+            vmsg1(loading_request, "finishLoadingWithError:", error);
+        }
+        objc_sync_exit(loading_request);
+        return;
     }
 
     const char *mime = utf8(msg0(response, "MIMEType"));
@@ -1943,26 +1947,108 @@ static BOOL loader_handle(id self, SEL command, id loading_request) {
         free(text);
     }
 
-    id content = msg0(loading_request, "contentInformationRequest");
-    if (content) {
-        const char *type = contains(url, ".m3u8") ? "public.m3u-playlist" :
-                           (contains(url, ".ts") ? "public.mpeg-2-transport-stream" : "public.mpeg-4");
-        vmsg1(content, "setContentType:", nsstr(type));
-        ((void (*)(id, SEL, long long))objc_msgSend)(content, sel_registerName("setContentLength:"), (long long)data_length(output_data));
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(content, sel_registerName("setByteRangeAccessSupported:"), YES);
+    // Cancellation may have arrived during playlist processing.
+    objc_sync_enter(loading_request);
+    if (!loader_stopped(loading_request)) {
+        objc_setAssociatedObject(loading_request, &g_loader_finished_key, nsstr("finished"), 1);
+        id content = msg0(loading_request, "contentInformationRequest");
+        if (content) {
+            const char *type = contains(url, ".m3u8") ? "public.m3u-playlist" :
+                               (contains(url, ".ts") ? "public.mpeg-2-transport-stream" : "public.mpeg-4");
+            vmsg1(content, "setContentType:", nsstr(type));
+            ((void (*)(id, SEL, long long))objc_msgSend)(content, sel_registerName("setContentLength:"), (long long)data_length(output_data));
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(content, sel_registerName("setByteRangeAccessSupported:"), YES);
+        }
+        id data_request = msg0(loading_request, "dataRequest");
+        if (data_request) vmsg1(data_request, "respondWithData:", output_data);
+        msg0(loading_request, "finishLoading");
     }
-    id data_request = msg0(loading_request, "dataRequest");
-    if (data_request) vmsg1(data_request, "respondWithData:", output_data);
-    msg0(loading_request, "finishLoading");
-    if (is_synthetic) objc_release(response);
-    objc_release(network_request);
-    free(url);
-    return YES;
+    objc_sync_exit(loading_request);
 }
 
 static BOOL loader_wait(id self, SEL command, id resource_loader, id loading_request) {
+    (void)self;
+    (void)command;
     (void)resource_loader;
-    return loader_handle(self, command, loading_request);
+    id request = msg0(loading_request, "request");
+    const char *custom_url = utf8(msg0(msg0(request, "URL"), "absoluteString"));
+    if (!custom_url) return NO;
+    char *url = https_scheme_url(custom_url);
+    if (!url) return NO;
+    if (is_twitch_hls_url(url)) {
+        tas_diag_metric(TAS_DIAG_HLS_INTERCEPTED, 1);
+        tas_diag_log_url("HLS_REQUEST", url, "transport=AVAssetResourceLoader");
+    }
+
+    if (TPKAdblockEnabledFast() && is_cached_ad_segment(url)) {
+        tas_diag_metric(TAS_DIAG_SYNTHETIC_SEGMENT, 1);
+        tas_diag_log_url("SYNTHETIC_SEGMENT", url, "transport=AVAssetResourceLoader");
+        id data = blank_video_data();
+        id response = http_response(url, 200, "video/mp4", data_length(data), nil);
+        loader_complete(loading_request, url, data, response, nil);
+        objc_release(response);
+        free(url);
+        return YES;
+    }
+
+    id network_request = msg0(request, "mutableCopy");
+    vmsg1(network_request, "setURL:", nsurl(url));
+    vmsg2(network_request, "setValue:forHTTPHeaderField:", nsstr("1"), nsstr(TAS_INTERNAL_HEADER));
+
+    objc_sync_enter(loading_request);
+    if (loader_stopped(loading_request) || objc_getAssociatedObject(loading_request, &g_loader_task_key)) {
+        objc_sync_exit(loading_request);
+        objc_release(network_request);
+        free(url);
+        return YES;
+    }
+    id held = objc_retain(loading_request);
+    id task = ((id (*)(id, SEL, id, id))objc_msgSend)(protocol_session(),
+        sel_registerName("dataTaskWithRequest:completionHandler:"), network_request,
+        (id)^(id data, id response, id error) {
+            const char *mime = utf8(msg0(response, "MIMEType"));
+            bool playlist = contains(url, ".m3u8") || (mime && contains(mime, "mpegurl"));
+            if (playlist && !error && data && response) {
+                id held_data = objc_retain(data);
+                id held_response = objc_retain(response);
+                vmsg1(manifest_worker_queue(), "addOperationWithBlock:", (id)^{
+                    loader_complete(held, url, held_data, held_response, nil);
+                    objc_release(held_data);
+                    objc_release(held_response);
+                    objc_release(held);
+                    free(url);
+                });
+            } else {
+                loader_complete(held, url, data, response, error);
+                objc_release(held);
+                free(url);
+            }
+        });
+    if (task) {
+        objc_setAssociatedObject(loading_request, &g_loader_task_key, task, 1);
+        msg0(task, "resume");
+    }
+    objc_sync_exit(loading_request);
+    objc_release(network_request);
+    if (!task) {
+        loader_complete(loading_request, url, nil, nil, nil);
+        objc_release(held);
+        free(url);
+    }
+    return YES;
+}
+
+static void loader_cancel(id self, SEL command, id resource_loader, id loading_request) {
+    (void)self;
+    (void)command;
+    (void)resource_loader;
+    objc_sync_enter(loading_request);
+    objc_setAssociatedObject(loading_request, &g_loader_cancelled_key, nsstr("cancelled"), 1);
+    id task = objc_retain(objc_getAssociatedObject(loading_request, &g_loader_task_key));
+    objc_setAssociatedObject(loading_request, &g_loader_task_key, nil, 1);
+    objc_sync_exit(loading_request);
+    msg0(task, "cancel");
+    objc_release(task);
 }
 
 static id asset_init(id self, SEL command, id url, id options) {
@@ -2071,6 +2157,8 @@ void vaft_initialize(void) {
                         (IMP)loader_wait, "B@:@@");
         class_addMethod(g_loader_class, sel_registerName("resourceLoader:shouldWaitForRenewalOfRequestedResource:"),
                         (IMP)loader_wait, "B@:@@");
+        class_addMethod(g_loader_class, sel_registerName("resourceLoader:didCancelLoadingRequest:"),
+                        (IMP)loader_cancel, "v@:@@");
         objc_registerClassPair(g_loader_class);
     }
 
