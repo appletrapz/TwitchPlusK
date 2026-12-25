@@ -2,6 +2,7 @@
 #import "Core/tpK-core-manager.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#include <string.h>
 
 @interface TPKNativeAnimatedView : UIImageView
 @property (nonatomic) NSUInteger currentFrameIndex;
@@ -244,8 +245,18 @@ void TPKChatEmoteAnimationSetup(void) {
             @selector(displayDidRefresh:), @selector(didMoveToWindow), @selector(animatedImage),
             @selector(currentFrame), @selector(currentFrameIndex), @selector(currentTime),
             @selector(setCurrentFrame:), @selector(setCurrentFrameIndex:), @selector(setCurrentTime:), @selector(paused)};
-        for (NSUInteger i = 0; i < sizeof(selectors) / sizeof(*selectors); ++i)
-            if (!class_getInstanceMethod(cls, selectors[i])) return;
+        // Extracted from React.framework in the supplied Twitch 32.5 IPA.
+        // didMoveToWindow and setAccessibilityIdentifier: are UIKit contracts.
+        const char *expected[] = {"v24@0:8@16", "v16@0:8", "v16@0:8",
+            "v24@0:8@16", "v16@0:8", "@16@0:8", "@16@0:8", "Q16@0:8",
+            "d16@0:8", "v24@0:8@16", "v24@0:8Q16", "v24@0:8d16", "B16@0:8"};
+        for (NSUInteger i = 0; i < sizeof(selectors) / sizeof(*selectors); ++i) {
+            Method method = class_getInstanceMethod(cls, selectors[i]);
+            if (!method || !method_getTypeEncoding(method) ||
+                strcmp(method_getTypeEncoding(method), expected[i]) != 0) return;
+        }
+        if (!method_getTypeEncoding(identifier) ||
+            strcmp(method_getTypeEncoding(identifier), "v24@0:8@16") != 0) return;
         groups = [NSMapTable strongToWeakObjectsMapTable];
         animatedViewClass = cls;
         setStillFrame = (void *)class_getMethodImplementation(UIImageView.class, @selector(setImage:));
