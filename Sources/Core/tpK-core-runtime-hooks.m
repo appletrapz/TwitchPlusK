@@ -539,11 +539,22 @@ static void RouteViewLifecycle(UIView *view) {
     tpk_trackPlayerHostViewLifecycle(view);
     if (!view.window || !view.superview) return;
 
-    NSString *name = NSStringFromClass(view.class);
-    BOOL legacy = [name.lowercaseString hasSuffix:@"chattranscriptview"];
-    BOOL replay = IsReplayChat(view);
-    BOOL live = [name isEqualToString:@"RCTScrollViewComponentView"] &&
+    // Class identity is stable across recycled views; avoid allocating a class
+    // name and lowercase copy for every unrelated UIView lifecycle event.
+    static char chatClassKindKey;
+    Class cls = view.class;
+    NSNumber *cached = objc_getAssociatedObject(cls, &chatClassKindKey);
+    if (!cached) {
+        NSString *name = NSStringFromClass(cls);
+        NSUInteger kind = [name.lowercaseString hasSuffix:@"chattranscriptview"] ? 1 :
+            [name isEqualToString:@"RCTScrollViewComponentView"] ? 2 : 0;
+        cached = @(kind);
+        objc_setAssociatedObject(cls, &chatClassKindKey, cached, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    BOOL legacy = cached.unsignedIntegerValue == 1;
+    BOOL live = cached.unsignedIntegerValue == 2 &&
         [view.accessibilityIdentifier isEqualToString:@"chat-message-list"];
+    BOOL replay = !legacy && !live && IsReplayChat(view);
     if (!replay && !legacy && !live) return;
     TPKChannelResolverNoteChatView(view, replay, legacy);
     tpk_setPlayerReloadVODState(view, replay);
