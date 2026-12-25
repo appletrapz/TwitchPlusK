@@ -162,8 +162,7 @@ static void Start(id self, SEL selector) {
         id object = weakObject;
         if (!object) return;
         BOOL known = [objc_getAssociatedObject(object, &approvedKey) boolValue];
-        BOOL adaptive = [objc_getAssociatedObject(object, &adaptiveKey) boolValue];
-        if (!known && !adaptive) return;
+        if (!known) return;
         runtime.global().setProperty(runtime, "__TPKKnownBundle", jsi::Value(known == YES));
         if (!Evaluate(runtime, moduleDiscovery)) {
             NativeWarning(@"Metro module resolver unavailable");
@@ -243,8 +242,9 @@ static void Start(id self, SEL selector) {
 static void Load(id self, SEL selector, id source) {
     BOOL approved = Approved(source);
     objc_setAssociatedObject(self, &approvedKey, @(approved), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(self, &adaptiveKey, @(!approved), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (!approved) NativeLog(@"unrecognized bundle; trying guarded adaptive emote adapters");
+    // Only Twitch 32.5's exact bundle has been checked. Module shape alone is not proof of behaviour.
+    objc_setAssociatedObject(self, &adaptiveKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!approved) NativeWarning(@"unverified bundle; JavaScript adapters remain inactive");
     originalLoad(self, selector, source);
 }
 
@@ -283,7 +283,8 @@ void TPKChatRuntimeSetup(void) {
         Method invalidate = class_getInstanceMethod(cls, @selector(invalidate));
         Method executor = class_getInstanceMethod(cls, @selector(callFunctionOnBufferedRuntimeExecutor:));
         if (!RuntimeMethodMatches(start, 0, NO) || !RuntimeMethodMatches(load, 1, YES) ||
-            !RuntimeMethodMatches(invalidate, 0, NO) || !RuntimeMethodMatches(executor, 1, NO)) {
+            !RuntimeMethodMatches(invalidate, 0, NO) || !RuntimeMethodMatches(executor, 1, NO) ||
+            strcmp(method_getTypeEncoding(executor), "v24@0:8^v16") != 0) {
             NativeWarning(@"React runtime lifecycle signatures changed; leaving chat hooks inactive");
             return;
         }
