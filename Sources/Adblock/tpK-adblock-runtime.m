@@ -14,12 +14,11 @@
 
 static void TPKAdblockRemoveAdControllers(void *pointer) {
     if (!pointer || (((uintptr_t)pointer & 0xFFFF800000000000) != 0)) return;
+    if (!TPKAdblockEnabledFast() || !TPKAdblockActiveMethodUsesProxy()) return;
     id object = (__bridge id)pointer;
     Ivar theaterIvar = class_getInstanceVariable(object_getClass(object),
                                                   "theaterAdController");
     if (!theaterIvar) return;
-
-    if (!TPKAdblockActiveMethodUsesProxy() || !TPKAdblockEnabledFast()) return;
     id theaterController = object_getIvar(object, theaterIvar);
     if (!theaterController) return;
     const char *names[] = {
