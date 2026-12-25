@@ -1929,7 +1929,8 @@ static void loader_complete(id loading_request, const char *url, id data, id res
     objc_sync_exit(loading_request);
     if (stopped) return;
 
-    if (error || !data || !response) {
+    NSInteger status = imsg0(response, "statusCode");
+    if (error || !data || !response || status < 200 || status >= 300 || status == 206) {
         tas_diag_metric(TAS_DIAG_HLS_FAILURE, 1);
         char detail[192];
         snprintf(detail, sizeof(detail), "transport=AVAssetResourceLoader status=%ld data=%s error=%s",
@@ -1960,7 +1961,7 @@ static void loader_complete(id loading_request, const char *url, id data, id res
     }
     char *text = NULL;
     id output_data = data;
-    if (contains(url, ".m3u8") || (mime && contains(mime, "mpegurl"))) {
+    if (TPKAdblockEnabledFast() && (contains(url, ".m3u8") || (mime && contains(mime, "mpegurl")))) {
         text = copy_data_text(data);
         if (text && starts_with(text, "#EXTM3U")) {
             char *processed = process_manifest(url, text, true);
@@ -1983,7 +1984,34 @@ static void loader_complete(id loading_request, const char *url, id data, id res
             ((void (*)(id, SEL, BOOL))objc_msgSend)(content, sel_registerName("setByteRangeAccessSupported:"), YES);
         }
         id data_request = msg0(loading_request, "dataRequest");
-        if (data_request) vmsg1(data_request, "respondWithData:", output_data);
+        if (data_request) {
+            long long requested = ((long long (*)(id, SEL))objc_msgSend)(data_request, sel_registerName("requestedOffset"));
+            long long current = ((long long (*)(id, SEL))objc_msgSend)(data_request, sel_registerName("currentOffset"));
+            long long offset = current > requested ? current : requested;
+            NSUInteger length = data_length(output_data);
+            NSInteger requested_length = imsg0(data_request, "requestedLength");
+            BOOL all_to_end = ((BOOL (*)(id, SEL))objc_msgSend)(data_request, sel_registerName("requestsAllDataToEndOfResource"));
+            if (offset < 0 || requested < 0 || (uint64_t)offset > length || requested_length < 0) {
+                id range_error = ((id (*)(id, SEL, id, NSInteger, id))objc_msgSend)(
+                    (id)objc_getClass("NSError"), sel_registerName("errorWithDomain:code:userInfo:"),
+                    nsstr("NSURLErrorDomain"), -1103, nil);
+                vmsg1(loading_request, "finishLoadingWithError:", range_error);
+                objc_sync_exit(loading_request);
+                return;
+            }
+            NSUInteger available = length - (NSUInteger)offset;
+            NSUInteger count = available;
+            if (!all_to_end) {
+                uint64_t consumed = (uint64_t)(offset - requested);
+                uint64_t remaining = consumed < (uint64_t)requested_length ? (uint64_t)requested_length - consumed : 0;
+                if (remaining < count) count = (NSUInteger)remaining;
+            }
+            if (count) {
+                id slice = offset == 0 && count == length ? output_data :
+                    data_from_bytes(data_bytes(output_data) + (NSUInteger)offset, count);
+                vmsg1(data_request, "respondWithData:", slice);
+            }
+        }
         msg0(loading_request, "finishLoading");
     }
     objc_sync_exit(loading_request);
@@ -2016,6 +2044,8 @@ static BOOL loader_wait(id self, SEL command, id resource_loader, id loading_req
 
     id network_request = msg0(request, "mutableCopy");
     vmsg1(network_request, "setURL:", nsurl(url));
+    // Fetch the complete representation; requested offsets refer to the rewritten output.
+    vmsg2(network_request, "setValue:forHTTPHeaderField:", nil, nsstr("Range"));
     vmsg2(network_request, "setValue:forHTTPHeaderField:", nsstr("1"), nsstr(TAS_INTERNAL_HEADER));
 
     objc_sync_enter(loading_request);
