@@ -15,30 +15,16 @@ public:
     const uint8_t *data() const override { return (const uint8_t *)text.data(); }
 };
 
-// Resolve the complete adapter interface before modifying any exports.
+// Exact bundle admission is enforced by the shared chat runtime.
 static const char *deletedAdapter = R"TPKDELETED(
 (function () {
   if (globalThis.__TPKNativeDeleted) return true;
-  const find = globalThis.__TPKFindModule;
-  if (typeof find !== 'function') return false;
-  const writable = (object, name) => !!object &&
-    typeof object[name] === 'function' &&
-    Object.getOwnPropertyDescriptor(object, name)?.writable === true;
-  const reactModule = find('React', 74, m => {
-    const r = m.default || m;
-    return ['createElement', 'cloneElement', 'isValidElement', 'createContext',
-      'useContext', 'useReducer', 'useEffect'].every(name => typeof r[name] === 'function');
-  });
-  const RN = find('ReactNative', 5, m => !!m.View && !!m.Pressable &&
-    typeof m.StyleSheet?.create === 'function');
-  const stores = find('ChatStore', 3747, m => writable(m, 'useChatSelector'));
-  const clientModule = find('LibraryTmiClient', 3750, m =>
-    writable(m.LibraryTmiClient?.prototype, 'onModeration') &&
-    writable(m.LibraryTmiClient?.prototype, 'onLine'));
-  const rows = find('ChatLine', 4997, m => writable(m, 'ChatLine'));
-  const bodies = find('MessageBody', 3935, m => writable(m, 'MessageBody'));
-  if (!reactModule || !RN || !stores || !clientModule || !rows || !bodies) return false;
-  const React = reactModule.default || reactModule, Client = clientModule.LibraryTmiClient;
+  const reactModule = __r(74), React = reactModule.default || reactModule, RN = __r(5);
+  const stores = __r(3747), Client = __r(3750).LibraryTmiClient;
+  const rows = __r(4997), bodies = __r(3935);
+  if (!Client || typeof Client.prototype.onModeration !== 'function' ||
+      typeof Client.prototype.onLine !== 'function' || typeof stores.useChatSelector !== 'function' ||
+      !rows.ChatLine || !bodies.MessageBody) return false;
   let clients = new WeakMap(), fallback = new WeakMap();
   const bindings = new WeakMap(), stampKey = Symbol('tpkModeration');
   const settingsCache = new Map(), listeners = new Set();
@@ -90,16 +76,15 @@ static const char *deletedAdapter = R"TPKDELETED(
   }
   function nativeLines(record, visit) {
     const state = record.store.getState();
-    if (!state || typeof state !== 'object') return;
     for (const list of [state.lines, state.pausedWindow]) if (Array.isArray(list))
       for (const item of list) {
-        const line = item?.line || item;
+        const line = item.line || item;
         if (supported(line)) visit(line);
       }
   }
   function attach(store) {
     if (!enabled || !store || typeof store.getState !== 'function') return null;
-    const state = store.getState(), client = state?._tmiClient;
+    const state = store.getState(), client = state._tmiClient;
     if (!client || typeof client !== 'object') return null;
     bindings.set(client, store);
     const record = owner(client);
@@ -113,7 +98,7 @@ static const char *deletedAdapter = R"TPKDELETED(
   }
   for (const name of ['disconnect', 'dispose']) {
     const original = Client.prototype[name];
-    if (typeof original !== 'function' || !writable(Client.prototype, name)) continue;
+    if (typeof original !== 'function') continue;
     Client.prototype[name] = function () {
       const record = clients.get(this);
       clients.delete(this);
@@ -152,7 +137,7 @@ static const char *deletedAdapter = R"TPKDELETED(
       if (['ban', 'timeout'].includes(event.kind) && (typeof event.userLogin !== 'string' || !event.userLogin)) return callback.apply(this, arguments);
       record.channel = target;
       const state = record.store.getState();
-      if (state?._tmiClient !== client) return callback.apply(this, arguments);
+      if (state._tmiClient !== client) return callback.apply(this, arguments);
       nativeLines(record, line => stamp(record, line));
       // Only native messages keep earlier nodes alive; the client retains the empty tail.
       record.tail.event = {kind: event.kind, channel: target, id: event.targetMsgId,
@@ -161,7 +146,7 @@ static const char *deletedAdapter = R"TPKDELETED(
       record.tail.next = {};
       record.tail = record.tail.next;
       for (const entry of record.listeners) {
-        const previous = stamp(record, entry.line)?.moderation;
+        const previous = stamp(record, entry.line).moderation;
         const value = resolve(record, entry.line);
         if (value && value.moderation !== previous) entry.refresh();
       }
@@ -187,7 +172,7 @@ static const char *deletedAdapter = R"TPKDELETED(
       return () => { owner.listeners.delete(entry); listeners.delete(entry); };
     }, [owner, line]);
     const record = owner ? resolve(owner, line) : null;
-    if (!record || !line || line.hidden) return React.createElement(originalRow, props);
+    if (!record || line.hidden) return React.createElement(originalRow, props);
     const config = settings(record.moderation.duration);
     if (!config.enabled) return React.createElement(originalRow, props);
     const expanded = config.mode === 2 || (config.mode === 1 && record.expanded);
