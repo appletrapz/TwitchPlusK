@@ -4,9 +4,17 @@ const char *TPKNativePickerSectionsScript(void) {
     // Twitch 32.3 prepends recents inside EmotePickerTray.
     return R"TPKPICKER(
 (function () {
-  const module = __r(4420), React = __r(74);
-  const Tray = module?.EmotePickerTray;
-  if (typeof Tray !== 'function' || typeof React?.createElement !== 'function') return false;
+  const find = globalThis.__TPKFindModule;
+  if (typeof find !== 'function') return false;
+  const module = find('EmotePickerTray', 4420, m => typeof m.EmotePickerTray === 'function' &&
+    Object.getOwnPropertyDescriptor(m, 'EmotePickerTray')?.writable === true);
+  const reactModule = find('React', 74, m => {
+    const r = m.default || m;
+    return ['createElement', 'cloneElement', 'createContext', 'memo', 'useContext',
+      'useState', 'useReducer', 'useRef', 'useEffect', 'useMemo'].every(name => typeof r[name] === 'function');
+  });
+  if (!module || !reactModule) return false;
+  const React = reactModule.default || reactModule, Tray = module.EmotePickerTray;
   if (Tray.tpkOrganizesPickerSets) return true;
 
   const widthCache = new WeakMap();
@@ -43,8 +51,13 @@ const char *TPKNativePickerSectionsScript(void) {
     if (baseCollator) return baseCollator.compare(a?.token ?? '', b?.token ?? '');
     return sortKey(a).localeCompare(sortKey(b));
   }
-  const jsxRuntime = __r(241), jsx = jsxRuntime?.jsx, jsxs = jsxRuntime?.jsxs;
-  if (globalThis.__TPKPickerJSX || jsx?.tpkPicker) return true;
+  // Global JSX interception depends on internal picker layout and is only
+  // enabled for an exact known bundle. The tray adapter is independent.
+  const jsxRuntime = globalThis.__TPKKnownBundle === true ? find('JSXRuntime', 241,
+    m => typeof m.jsx === 'function' && Object.getOwnPropertyDescriptor(m, 'jsx')?.writable === true &&
+    (typeof m.jsxs !== 'function' || Object.getOwnPropertyDescriptor(m, 'jsxs')?.writable === true)) : null;
+  const jsx = jsxRuntime?.jsx, jsxs = jsxRuntime?.jsxs;
+  if (globalThis.__TPKPickerJSX || jsx?.tpkPicker) return false;
   const ui = React.createContext(null);
   let ticket = 0;
   const pending = new Map();
@@ -374,7 +387,15 @@ const char *TPKNativePickerSectionsScript(void) {
       recents: trayRecents, sections: traySections}));
   }
 
-  const host = props => React.createElement(Picker, {...props, key: props.channelID});
+  const host = props => {
+    // A future Twitch version may change the tray's model without renaming it.
+    const valid = props && Array.isArray(props.sections) &&
+      props.sections.every(section => section && typeof section.id === 'string' &&
+        Array.isArray(section.emotes) && section.emotes.every(e => e && typeof e.id === 'string')) &&
+      (props.recents == null || Array.isArray(props.recents));
+    if (globalThis.__TPKKnownBundle !== true && !valid) return React.createElement(Tray, props);
+    return React.createElement(Picker, {...props, key: props.channelID});
+  };
   host.tpkOrganizesPickerSets = true;
   module.EmotePickerTray = host;
   return module.EmotePickerTray === host;
