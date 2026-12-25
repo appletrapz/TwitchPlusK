@@ -554,7 +554,7 @@ static void RouteViewLifecycle(UIView *view) {
     BOOL legacy = cached.unsignedIntegerValue == 1;
     BOOL live = cached.unsignedIntegerValue == 2 &&
         [view.accessibilityIdentifier isEqualToString:@"chat-message-list"];
-    BOOL replay = !legacy && !live && IsReplayChat(view);
+    BOOL replay = IsReplayChat(view);
     if (!replay && !legacy && !live) return;
     TPKChannelResolverNoteChatView(view, replay, legacy);
     tpk_setPlayerReloadVODState(view, replay);
