@@ -365,6 +365,16 @@ NSURLRequest *TPKAdblockPrepareRequest(NSURLRequest *request, BOOL *blocked) {
         if (!proxyURL) continue;
         NSURL *rewritten = TPKAdblockRewriteURLThroughProxy(prepared.URL, proxyURL);
         if (![rewritten isEqual:prepared.URL]) {
+            // A different origin must not inherit the Twitch account's
+            // credentials. Proxy Basic authentication is configured separately.
+            if ([prepared.URL.host caseInsensitiveCompare:rewritten.host] != NSOrderedSame ||
+                ![prepared.URL.scheme isEqualToString:rewritten.scheme] ||
+                ![(prepared.URL.port ?: ([prepared.URL.scheme isEqualToString:@"https"] ? @443 : @80))
+                   isEqual:(rewritten.port ?: ([rewritten.scheme isEqualToString:@"https"] ? @443 : @80))]) {
+                [prepared setValue:nil forHTTPHeaderField:@"Authorization"];
+                [prepared setValue:nil forHTTPHeaderField:@"Cookie"];
+                prepared.HTTPShouldHandleCookies = NO;
+            }
             prepared.URL = rewritten;
             NSString *authorization = TPKAdblockBasicAuthHeader(proxyURL);
             if (authorization)
