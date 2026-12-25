@@ -205,7 +205,12 @@ id TPKChatEmotesReceive(id socket, id message) {
 
 static const char *localEmotesAdapter = R"TPKOWN(
 (function (enrich) {
-  const prototype = __r(3866).TMICommands?.prototype;
+  const find = globalThis.__TPKFindModule;
+  if (typeof find !== 'function') return false;
+  const commands = find('TMICommands', 3866, m =>
+    typeof m.TMICommands?.prototype?.raiseChatOrAction === 'function' &&
+    Object.getOwnPropertyDescriptor(m.TMICommands.prototype, 'raiseChatOrAction')?.writable === true);
+  const prototype = commands?.TMICommands?.prototype;
   const original = prototype?.raiseChatOrAction;
   if (typeof original !== 'function') return false;
   if (original.tpkLocalEmotes) return true;
