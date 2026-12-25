@@ -37,6 +37,11 @@ void TPKNativeSetEmoteHeight(CGFloat height) {
 static char approvedKey, invalidKey;
 static NSHashTable *runtimes;
 static BOOL refreshPending;
+static NSUInteger pendingRefreshMask;
+enum {
+    TPKRefreshAppearance = 1 << 0,
+    TPKRefreshPaints = 1 << 1,
+};
 static void (*originalStart)(id, SEL);
 static void (*originalLoad)(id, SEL, id);
 static void (*originalInvalidate)(id, SEL);
@@ -212,17 +217,28 @@ void TPKChatRuntimeSetup(void) {
                                           TPKSevenTVCosmeticsDidChangeNotification])
             [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
                 usingBlock:^(NSNotification *notification) {
+                    // Cosmetic data changes must not cause the moderation and
+                    // emote-size adapters to rerender. Coalesce all pending categories.
+                    if ([notification.name isEqualToString:TPKSevenTVCosmeticsDidChangeNotification])
+                        pendingRefreshMask |= TPKRefreshPaints;
+                    else
+                        pendingRefreshMask |= TPKRefreshAppearance | TPKRefreshPaints;
                     if (refreshPending) return;
                     refreshPending = YES;
                     dispatch_async(dispatch_get_main_queue(), ^{
                         refreshPending = NO;
+                        NSUInteger mask = pendingRefreshMask;
+                        pendingRefreshMask = 0;
                         NSArray *objects;
                         @synchronized(runtimes) { objects = runtimes.allObjects; }
-                        for (id object in objects) Enqueue(object, [object](jsi::Runtime &runtime) {
+                        for (id object in objects) Enqueue(object, [object, mask](jsi::Runtime &runtime) {
                             if (![objc_getAssociatedObject(object, &approvedKey) boolValue]) return;
-                            Evaluate(runtime, "!!(globalThis.__TPKEmoteSize && __TPKEmoteSize.refresh())");
-                            Evaluate(runtime, "!!(globalThis.__TPKNativeFirstChatter && __TPKNativeFirstChatter.refresh())");
-                            Evaluate(runtime, "!!(globalThis.__TPKNativeDeleted && __TPKNativeDeleted.refresh())");
+                            if (mask & TPKRefreshAppearance) {
+                                Evaluate(runtime, "!!(globalThis.__TPKEmoteSize && __TPKEmoteSize.refresh())");
+                                Evaluate(runtime, "!!(globalThis.__TPKNativeFirstChatter && __TPKNativeFirstChatter.refresh())");
+                                Evaluate(runtime, "!!(globalThis.__TPKNativeDeleted && __TPKNativeDeleted.refresh())");
+                            }
+                            if (!(mask & TPKRefreshPaints)) return;
                             if (TPKSevenTVCosmeticsPaintStyle() != TPKSevenTVPaintStyleOff) {
                                 if (Evaluate(runtime, "!!(globalThis.__TPKPaintNames && __TPKPaintNames.setEnabled(true))"))
                                     Evaluate(runtime, "!!(globalThis.__TPKPaintNames && __TPKPaintNames.refresh())");
