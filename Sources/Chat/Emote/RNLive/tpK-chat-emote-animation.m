@@ -25,7 +25,7 @@ static void Reconcile(TPKChatAnimationGroup *group);
 @implementation TPKChatAnimationMember
 - (void)dealloc {
     TPKChatAnimationGroup *group = _group;
-    dispatch_async(dispatch_get_main_queue(), ^{ Reconcile(group); });
+    if (group) dispatch_async(dispatch_get_main_queue(), ^{ Reconcile(group); });
 }
 @end
 
@@ -106,6 +106,8 @@ static void Leave(TPKNativeAnimatedView *view) {
     member.wantsAnimation = NO;
     [group.members removeObject:member];
     Reconcile(group);
+    // Explicit removal has already reconciled the group. Avoid a second queued pass in dealloc.
+    member.group = nil;
     objc_setAssociatedObject(view, &memberKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
@@ -120,6 +122,7 @@ static NSString *ImageIdentity(UIView *view) {
 }
 
 static void Join(TPKNativeAnimatedView *view) {
+    if (!view.window) return;
     if (objc_getAssociatedObject(view, &memberKey) || objc_getAssociatedObject(view, &awaitingImageKey)) return;
     NSString *identity = ImageIdentity(view);
     id<TPKNativeAnimationFrames> image = (id)view.animatedImage;
@@ -201,6 +204,10 @@ static void Refresh(TPKNativeAnimatedView *view, SEL selector, CADisplayLink *li
 static void Window(TPKNativeAnimatedView *view, SEL selector) {
     nativeWindow(view, selector);
     if (!NSThread.isMainThread) return;
+    if (!view.window) {
+        Leave(view);
+        return;
+    }
     Join(view);
     TPKChatAnimationMember *member = objc_getAssociatedObject(view, &memberKey);
     if (member) Reconcile(member.group);
