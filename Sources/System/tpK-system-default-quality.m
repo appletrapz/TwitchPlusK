@@ -47,6 +47,11 @@ static NSInteger tpk_dqWantedQuality(void) {
 
 static id tpk_dqGet(id object, SEL selector) {
     if (!object || ![object respondsToSelector:selector]) return nil;
+    Method method = class_getInstanceMethod(object_getClass(object), selector);
+    if (!method || method_getNumberOfArguments(method) != 2) return nil;
+    char result[8] = {0};
+    method_getReturnType(method, result, sizeof(result));
+    if (result[0] != '@') return nil;
     return ((id (*)(id, SEL))objc_msgSend)(object, selector);
 }
 
@@ -385,9 +390,19 @@ static void tpk_dqViewURL(id self, SEL _cmd, id url) {
     tpk_dqViewChanged(self);
 }
 
-static IMP tpk_dqHook(Class cls, SEL selector, IMP replacement) {
+static IMP tpk_dqHook(Class cls, SEL selector, IMP replacement, const char *arguments) {
     Method method = class_getInstanceMethod(cls, selector);
-    if (!method) return NULL;
+    if (!method || method_getNumberOfArguments(method) != 2 + strlen(arguments)) return NULL;
+    char type[16] = {0};
+    method_getReturnType(method, type, sizeof(type));
+    if (type[0] != 'v') return NULL;
+    for (NSUInteger i = 0; arguments[i]; ++i) {
+        method_getArgumentType(method, (unsigned int)i + 2, type, sizeof(type));
+        if (type[0] != arguments[i]) {
+            tpk_dqLog(@"incompatible signature: %@", NSStringFromSelector(selector));
+            return NULL;
+        }
+    }
     IMP original = method_getImplementation(method);
     const char *types = method_getTypeEncoding(method);
     if (!class_addMethod(cls, selector, replacement, types)) {
@@ -403,19 +418,19 @@ static BOOL tpk_dqInstallHooks(void) {
     Class view = NSClassFromString(@"TwitchIVSPlayerView");
     if (!player || !view) return NO;
     installed = YES;
-    s_origLoad = tpk_dqHook(player, @selector(load:), (IMP)tpk_dqLoadMarkLoading);
-    s_origLoadConfig = tpk_dqHook(player, @selector(load:configuration:), (IMP)tpk_dqLoadConfig);
-    s_origLoadSource = tpk_dqHook(player, @selector(loadSource:), (IMP)tpk_dqLoadSource);
+    s_origLoad = tpk_dqHook(player, @selector(load:), (IMP)tpk_dqLoadMarkLoading, "@");
+    s_origLoadConfig = tpk_dqHook(player, @selector(load:configuration:), (IMP)tpk_dqLoadConfig, "@@");
+    s_origLoadSource = tpk_dqHook(player, @selector(loadSource:), (IMP)tpk_dqLoadSource, "@");
     s_origLoadSourceConfig = tpk_dqHook(player, NSSelectorFromString(@"loadSource:configuration:"),
-                                       (IMP)tpk_dqLoadSourceConfig);
-    s_origStateChanged = tpk_dqHook(player, @selector(onStateChanged:), (IMP)tpk_dqStateChanged);
-    s_origSetQuality = tpk_dqHook(player, @selector(setQuality:), (IMP)tpk_dqPlayerSetQuality);
+                                       (IMP)tpk_dqLoadSourceConfig, "@@");
+    s_origStateChanged = tpk_dqHook(player, @selector(onStateChanged:), (IMP)tpk_dqStateChanged, "i");
+    s_origSetQuality = tpk_dqHook(player, @selector(setQuality:), (IMP)tpk_dqPlayerSetQuality, "@");
     s_origSetQualityAdaptive = tpk_dqHook(player, @selector(setQuality:adaptive:),
-                                          (IMP)tpk_dqPlayerSetQualityAdaptive);
-    s_origSetAuto = tpk_dqHook(player, @selector(setAutoQualityMode:), (IMP)tpk_dqPlayerSetAuto);
-    s_origViewOwns = tpk_dqHook(view, @selector(setOwnsMediaSession:), (IMP)tpk_dqViewOwns);
-    s_origViewWindow = tpk_dqHook(view, @selector(didMoveToWindow), (IMP)tpk_dqViewWindow);
-    s_origViewURL = tpk_dqHook(view, @selector(setStreamUrl:), (IMP)tpk_dqViewURL);
+                                          (IMP)tpk_dqPlayerSetQualityAdaptive, "@B");
+    s_origSetAuto = tpk_dqHook(player, @selector(setAutoQualityMode:), (IMP)tpk_dqPlayerSetAuto, "B");
+    s_origViewOwns = tpk_dqHook(view, @selector(setOwnsMediaSession:), (IMP)tpk_dqViewOwns, "B");
+    s_origViewWindow = tpk_dqHook(view, @selector(didMoveToWindow), (IMP)tpk_dqViewWindow, "");
+    s_origViewURL = tpk_dqHook(view, @selector(setStreamUrl:), (IMP)tpk_dqViewURL, "@");
     if (!s_origStateChanged || !(s_origSetQuality || s_origSetQualityAdaptive) || !s_origSetAuto) {
         tpk_dqLog(@"player hooks incomplete");
     }
