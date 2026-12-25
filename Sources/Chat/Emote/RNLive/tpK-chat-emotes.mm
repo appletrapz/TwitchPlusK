@@ -9,6 +9,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cmath>
+#include <cfloat>
 #define JSI_EXPORT __attribute__((visibility("hidden")))
 #include <jsi/jsi.h>
 
@@ -17,6 +18,7 @@ namespace jsi = facebook::jsi;
 // IRC ranges count Unicode code points, not UTF-8 bytes or UTF-16 units.
 namespace TPKChatIRC {
 using Resolve = std::function<std::string(const std::string &, const std::string &, const std::string &)>;
+using ObserveRoom = std::function<void(const std::string &, const std::string &)>;
 static bool Number(const std::string &text, size_t &value) {
     if (text.empty()) return false;
     auto result = std::from_chars(text.data(), text.data() + text.size(), value);
@@ -70,7 +72,7 @@ static bool MatchEmotes(const std::string &body, const std::string &channel, con
     finish();
     return true;
 }
-static std::string Line(const std::string &line, const Resolve &resolve) {
+static std::string Line(const std::string &line, const Resolve &resolve, const ObserveRoom &observe) {
     if (line.empty() || line.size() > 65536 || line[0] != '@') return line;
     size_t tagsEnd = line.find(' '), cursor = tagsEnd;
     if (tagsEnd == std::string::npos) return line;
@@ -83,15 +85,14 @@ static std::string Line(const std::string &line, const Resolve &resolve) {
     size_t commandEnd = line.find(' ', cursor);
     if (commandEnd == std::string::npos) return line;
     std::string command = line.substr(cursor, commandEnd - cursor);
-    if (command != "PRIVMSG" && command != "USERNOTICE") return line;
+    if (command != "PRIVMSG" && command != "USERNOTICE" && command != "ROOMSTATE") return line;
     cursor = commandEnd + 1;
+    if (cursor >= line.size() || line[cursor] != '#') return line;
     size_t targetEnd = line.find(' ', cursor);
-    if (targetEnd == std::string::npos || line[cursor] != '#' || targetEnd == cursor + 1) return line;
+    if (targetEnd == std::string::npos) targetEnd = line.size();
+    if (targetEnd == cursor + 1) return line;
     std::string channel = line.substr(cursor + 1, targetEnd - cursor - 1);
-    size_t bodyStart = line.find(" :", targetEnd);
-    if (bodyStart == std::string::npos) return line;
-    bodyStart += 2;
-    std::string body = line.substr(bodyStart), emotes, room;
+    std::string emotes, room;
     size_t emoteStart = std::string::npos, emoteLength = 0;
     for (size_t start = 1; start < tagsEnd;) {
         size_t end = line.find(';', start);
@@ -103,6 +104,11 @@ static std::string Line(const std::string &line, const Resolve &resolve) {
         } else if (tag.compare(0, 8, "room-id=") == 0) room = tag.substr(8);
         start = end + 1;
     }
+    if (!room.empty()) observe(channel, room);
+    if (command == "ROOMSTATE") return line;
+    size_t bodyStart = line.find(" :", targetEnd);
+    if (bodyStart == std::string::npos) return line;
+    std::string body = line.substr(bodyStart + 2);
     Positions occupied;
     for (size_t start = 0; start < emotes.size();) {
         size_t end = emotes.find('/', start);
@@ -133,7 +139,7 @@ static std::string Line(const std::string &line, const Resolve &resolve) {
     else result.replace(emoteStart, emoteLength, additions);
     return result;
 }
-static std::string Frame(const std::string &text, const Resolve &resolve) {
+static std::string Frame(const std::string &text, const Resolve &resolve, const ObserveRoom &observe) {
     if (text.size() > 1048576) return text;
     std::string output;
     size_t start = 0;
@@ -141,7 +147,7 @@ static std::string Frame(const std::string &text, const Resolve &resolve) {
         size_t end = text.find('\n', start);
         if (end == std::string::npos) end = text.size();
         size_t contentEnd = end > start && text[end-1] == '\r' ? end-1 : end;
-        output += Line(text.substr(start, contentEnd-start), resolve);
+        output += Line(text.substr(start, contentEnd-start), resolve, observe);
         output.append(text, contentEnd, end-contentEnd);
         if (end < text.size()) output += '\n';
         start = end + 1;
@@ -158,26 +164,92 @@ static BOOL ProviderURL(NSURL *url) {
 - (NSURL *)url;
 @end
 
+// Only identities observed on Twitch's existing IRC transport are admitted.
+// A room-id is independent of whether the broadcaster has a live stream.
+static NSMutableDictionary<NSString *, NSDictionary *> *TPKChatRoomIdentities(void) {
+    static NSMutableDictionary *rooms;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ rooms = [NSMutableDictionary dictionary]; });
+    return rooms;
+}
+
+static NSString *TPKRoomID(const std::string &room) {
+    size_t number = 0;
+    if (room.size() > 10 || !TPKChatIRC::Number(room, number) ||
+        !number || number > UINT32_MAX) return nil;
+    return [NSString stringWithFormat:@"%u", (unsigned int)number];
+}
+
+static void TPKObserveChatRoom(const std::string &channel, const std::string &room) {
+    NSString *login = [NSString stringWithUTF8String:channel.c_str()].lowercaseString;
+    NSString *roomID = TPKRoomID(room);
+    if (!roomID || !login.length || login.length > 25 ||
+        [login rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:
+            @"abcdefghijklmnopqrstuvwxyz0123456789_"].invertedSet].location != NSNotFound) return;
+    NSMutableDictionary *rooms = TPKChatRoomIdentities();
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    BOOL prefetch = NO;
+    @synchronized (rooms) {
+        NSDictionary *previous = rooms[login];
+        prefetch = ![previous[@"id"] isEqual:roomID] || now - [previous[@"time"] doubleValue] >= 60.0;
+        if (prefetch) {
+            if (!previous && rooms.count >= 16) {
+                NSString *oldest = nil;
+                double oldestTime = DBL_MAX;
+                for (NSString *key in rooms) {
+                    double timestamp = [rooms[key][@"time"] doubleValue];
+                    if (timestamp < oldestTime) { oldest = key; oldestTime = timestamp; }
+                }
+                if (oldest) [rooms removeObjectForKey:oldest];
+            }
+            rooms[login] = @{@"id": roomID, @"time": @(now)};
+        }
+    }
+    if (prefetch) [TPKEmoteCatalog.sharedCatalog prefetchChannelID:roomID];
+}
+
+static NSString *TPKObservedRoomID(NSString *login) {
+    if (!login.length) return nil;
+    NSMutableDictionary *rooms = TPKChatRoomIdentities();
+    @synchronized (rooms) {
+        NSDictionary *entry = rooms[login];
+        if (entry && NSProcessInfo.processInfo.systemUptime - [entry[@"time"] doubleValue] < 600.0)
+            return entry[@"id"];
+    }
+    return nil;
+}
+
 static TPKChatIRC::Resolve TPKChatEmoteResolver(void) {
     TPKManager *manager = TPKManager.sharedManager;
     NSString *login = manager.currentChannelName.lowercaseString, *channelID = manager.currentChannelTwitchID;
-    TPKEmoteCatalogView *view = TPKEmoteCatalog.sharedCatalog.view;
-    BOOL channelMatches = channelID.length && [view.activeChannelID isEqualToString:channelID];
+    TPKEmoteCatalog *catalog = TPKEmoteCatalog.sharedCatalog;
     NSInteger resolution = TPKChatAppearanceConfig.sharedConfig.emoteImageResolution;
     NSMutableDictionary<NSString *, NSString *> *resolved = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, TPKEmoteCatalogView *> *views = [NSMutableDictionary dictionary];
     return [=](const std::string &channel, const std::string &room, const std::string &word) {
-        NSString *target = [NSString stringWithUTF8String:channel.c_str()];
-        NSString *roomID = [NSString stringWithUTF8String:room.c_str()];
-        if (!login.length || ![login isEqualToString:target.lowercaseString] ||
-            (roomID.length && ![channelID isEqualToString:roomID])) return std::string();
+        NSString *target = [NSString stringWithUTF8String:channel.c_str()].lowercaseString;
+        if (!target.length) return std::string();
+        NSString *roomID = room.empty() ? TPKObservedRoomID(target) : TPKRoomID(room);
+        if (!room.empty() && !roomID) return std::string();
+        if (!roomID && [login isEqualToString:target]) roomID = channelID;
+        if (!roomID.length) return std::string();
         NSString *name = [[NSString alloc] initWithBytes:word.data() length:word.size() encoding:NSUTF8StringEncoding];
-        if (resolved[name]) return std::string(resolved[name].UTF8String);
+        if (!name.length) return std::string();
+        NSString *key = [NSString stringWithFormat:@"%@:%@", roomID, name];
+        if (resolved[key]) return std::string(resolved[key].UTF8String);
+        TPKEmoteCatalogView *view = views[roomID];
+        if (!view) {
+            view = [catalog viewForChannelID:roomID];
+            if (view) views[roomID] = view;
+        }
         TPKEmoteDescriptor *emote = [view resolveEmoteNamed:name];
-        if (!emote || (emote.scope != TPKEmoteScopeGlobal && !channelMatches)) return std::string();
+        if (!emote || (emote.scope != TPKEmoteScopeGlobal && ![view.activeChannelID isEqualToString:roomID]))
+            return std::string();
         NSURL *image = [emote imageURLForResolution:resolution];
         if (!ProviderURL(image) || image.absoluteString.length > 1024) return std::string();
         NSString *identifier = TPKChatEmoteIdentifier(image, emote.nativeSize);
-        resolved[name] = identifier;
+        if (!identifier.length) return std::string();
+        resolved[key] = identifier;
         return std::string(identifier.UTF8String);
     };
 }
@@ -195,7 +267,7 @@ id TPKChatEmotesReceive(id socket, id message) {
     NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
     std::string original((const char *)bytes.bytes, bytes.length);
     @try {
-        std::string enriched = TPKChatIRC::Frame(original, TPKChatEmoteResolver());
+        std::string enriched = TPKChatIRC::Frame(original, TPKChatEmoteResolver(), TPKObserveChatRoom);
         if (enriched == original) return message;
         NSData *data = [NSData dataWithBytes:enriched.data() length:enriched.size()];
         return binary ? data : [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
