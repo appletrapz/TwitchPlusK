@@ -265,7 +265,7 @@ static char TPKAdblockPlayerStatusContext;
 - (instancetype)tpk_adblock_init {
     AVPlayer *player = [self tpk_adblock_init];
 
-    if (TPKAdblockActiveMethod() != TPKAdblockMethodProxy) {
+    if (TPKAdblockActiveMethod() == TPKAdblockMethodProxyPlusLocal && TPKAdblockEnabledFast()) {
         [player addObserver:player forKeyPath:@"status"
             options:NSKeyValueObservingOptionNew context:&TPKAdblockPlayerStatusContext];
     }
@@ -276,10 +276,12 @@ static char TPKAdblockPlayerStatusContext;
                                    ofObject:(id)object
                                      change:(NSDictionary<NSKeyValueChangeKey, id> *)change
                                     context:(void *)context {
-    if (context == &TPKAdblockPlayerStatusContext &&
-        [keyPath isEqualToString:@"status"] && TPKAdblockIsEnabled() &&
-        [change[NSKeyValueChangeNewKey] integerValue] == AVPlayerStatusReadyToPlay) {
-        [self play];
+    if (context == &TPKAdblockPlayerStatusContext) {
+        if (object == self && [keyPath isEqualToString:@"status"] && TPKAdblockEnabledFast() &&
+            [change[NSKeyValueChangeNewKey] integerValue] == AVPlayerStatusReadyToPlay) {
+            [self play];
+        }
+        // Never forward our own KVO context to the original observer handler.
         return;
     }
     [self tpk_adblock_observeValueForKeyPath:keyPath ofObject:object
@@ -487,11 +489,14 @@ void TPKAdblockInstallRuntimeHooks(void) {
             BOOL assetHook = TPKAdblockExchangeInstanceMethod(AVURLAsset.class,
                 AVURLAsset.class, @selector(initWithURL:options:),
                 @selector(tpk_adblock_initWithURL:options:));
-            BOOL playerInitHook = TPKAdblockExchangeInstanceMethod(AVPlayer.class,
-                AVPlayer.class, @selector(init), @selector(tpk_adblock_init));
-            BOOL playerKVOHook = TPKAdblockExchangeInstanceMethod(AVPlayer.class,
-                AVPlayer.class, @selector(observeValueForKeyPath:ofObject:change:context:),
-                @selector(tpk_adblock_observeValueForKeyPath:ofObject:change:context:));
+            BOOL playerInitHook = NO, playerKVOHook = NO;
+            if (TPKAdblockActiveMethod() == TPKAdblockMethodProxyPlusLocal) {
+                playerKVOHook = TPKAdblockExchangeInstanceMethod(AVPlayer.class,
+                    AVPlayer.class, @selector(observeValueForKeyPath:ofObject:change:context:),
+                    @selector(tpk_adblock_observeValueForKeyPath:ofObject:change:context:));
+                if (playerKVOHook) playerInitHook = TPKAdblockExchangeInstanceMethod(AVPlayer.class,
+                    AVPlayer.class, @selector(init), @selector(tpk_adblock_init));
+            }
             os_log(OS_LOG_DEFAULT, "[TPK-Adblock] AVURLAsset hook installed=%d", assetHook);
             os_log(OS_LOG_DEFAULT, "[TPK-Adblock] AVPlayer hooks installed=%d/%d",
                    playerInitHook, playerKVOHook);
@@ -515,12 +520,14 @@ void TPKAdblockInstallRuntimeHooks(void) {
             if (TPKEmoteProxyIsEnabled()) {
                 [addresses addObjectsFromArray:TPKEmoteProxyEffectiveAddresses()];
             }
-            if (TPKAdblockActiveMethod() == TPKAdblockMethodProxyPlusLocal) {
-                [addresses addObjectsFromArray:TPKAdblockComboProxyEffectiveAddresses()];
-            } else if (TPKAdblockActiveMethod() == TPKAdblockMethodProxy) {
-                [addresses addObjectsFromArray:TPKAdblockEffectiveProxyAddresses()];
+            if (TPKAdblockEnabledFast()) {
+                if (TPKAdblockActiveMethod() == TPKAdblockMethodProxyPlusLocal) {
+                    [addresses addObjectsFromArray:TPKAdblockComboProxyEffectiveAddresses()];
+                } else if (TPKAdblockActiveMethod() == TPKAdblockMethodProxy) {
+                    [addresses addObjectsFromArray:TPKAdblockEffectiveProxyAddresses()];
+                }
             }
-            for (NSString *address in addresses) {
+            for (NSString *address in [NSOrderedSet orderedSetWithArray:addresses]) {
                 dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
                     NSURL *proxyURL = TPKAdblockNormalizedProxyURL(address);
                     if (proxyURL) TPKAdblockProxyIsPrefixStyle(proxyURL);
