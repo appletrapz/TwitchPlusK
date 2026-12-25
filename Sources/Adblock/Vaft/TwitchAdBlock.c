@@ -36,6 +36,7 @@ extern id objc_getAssociatedObject(id object, const void *key);
 extern int objc_sync_enter(id object);
 extern int objc_sync_exit(id object);
 extern id objc_retain(id object);
+extern id objc_autorelease(id object);
 extern void objc_release(id object);
 extern void objc_setAssociatedObject(id object, const void *key, id value, uintptr_t policy);
 extern uint32_t arc4random_uniform(uint32_t upper_bound);
@@ -176,7 +177,8 @@ static Class g_protocol_class;
 static Class g_loader_class;
 
 static char *absolute_url(const char *base, const char *relative);
-static char *process_manifest(const char *url, const char *playlist, bool custom_scheme);
+static char *process_manifest(const char *url, const char *playlist, bool custom_scheme, id owner, const void *cancel_key);
+static id protocol_session(void);
 static id manifest_worker_queue(void);
 
 static void copy_string(char *destination, size_t capacity, const char *source) {
@@ -510,11 +512,97 @@ static id make_internal_request(const char *url, const char *method) {
     return request;
 }
 
-static id synchronous_request(id request, id *response, id *error) {
-    return ((id (*)(id, SEL, id, id *, id *))objc_msgSend)(
-        (id)objc_getClass("NSURLConnection"),
-        sel_registerName("sendSynchronousRequest:returningResponse:error:"),
-        request, response, error);
+typedef struct {
+    id owner;
+    const void *cancel_key;
+    double deadline;
+} TASFetchContext;
+
+static _Thread_local TASFetchContext *g_fetch_context;
+
+static double monotonic_seconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+}
+
+static bool fetch_cancelled(void) {
+    TASFetchContext *context = g_fetch_context;
+    return !TPKAdblockEnabledFast() ||
+           (context && objc_getAssociatedObject(context->owner, context->cancel_key));
+}
+
+static bool fetch_budget_available(void) {
+    return !fetch_cancelled() &&
+           (!g_fetch_context || monotonic_seconds() < g_fetch_context->deadline);
+}
+
+typedef struct {
+    atomic_uint references;
+    dispatch_semaphore_t finished;
+    id data, response, error;
+} TASFetchResult;
+
+static void release_fetch_result(TASFetchResult *result) {
+    if (atomic_fetch_sub_explicit(&result->references, 1, memory_order_acq_rel) != 1) return;
+    objc_release(result->data);
+    objc_release(result->response);
+    objc_release(result->error);
+    dispatch_release(result->finished);
+    free(result);
+}
+
+// The callers run on the bounded manifest worker queue, never the UI or the
+// URLSession delegate queue. Keep the existing ordered selection logic but
+// make every network wait cancellable and subject to a total deadline.
+static id fetch_on_worker(id request, id *response, id *error) {
+    if (response) *response = nil;
+    if (error) *error = nil;
+    if (!request || !fetch_budget_available()) return nil;
+    double deadline = monotonic_seconds() + 4.0;
+    if (g_fetch_context && g_fetch_context->deadline < deadline)
+        deadline = g_fetch_context->deadline;
+    TASFetchResult *result = calloc(1, sizeof(*result));
+    if (!result) return nil;
+    atomic_init(&result->references, 2);
+    result->finished = dispatch_semaphore_create(0);
+    id task = objc_retain(((id (*)(id, SEL, id, id))objc_msgSend)(protocol_session(),
+        sel_registerName("dataTaskWithRequest:completionHandler:"), request,
+        (id)^(id data, id reply, id failure) {
+            result->data = objc_retain(data);
+            result->response = objc_retain(reply);
+            result->error = objc_retain(failure);
+            dispatch_semaphore_signal(result->finished);
+            release_fetch_result(result);
+        }));
+    if (!task) {
+        release_fetch_result(result);
+        release_fetch_result(result);
+        return nil;
+    }
+    msg0(task, "resume");
+    bool done = false;
+    while (!fetch_cancelled() && monotonic_seconds() < deadline) {
+        if (dispatch_semaphore_wait(result->finished,
+                dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) == 0) {
+            done = true;
+            break;
+        }
+    }
+    id data = nil;
+    if (done && !fetch_cancelled()) {
+        data = objc_autorelease(objc_retain(result->data));
+        if (response) *response = objc_autorelease(objc_retain(result->response));
+        if (error) *error = objc_autorelease(objc_retain(result->error));
+    } else {
+        msg0(task, "cancel");
+        if (error) *error = ((id (*)(id, SEL, id, NSInteger, id))objc_msgSend)(
+            (id)objc_getClass("NSError"), sel_registerName("errorWithDomain:code:userInfo:"),
+            nsstr("NSURLErrorDomain"), fetch_cancelled() ? -999 : -1001, nil);
+    }
+    objc_release(task);
+    release_fetch_result(result);
+    return data;
 }
 
 static id blank_video_data(void) {
@@ -599,7 +687,7 @@ static void protocol_complete(id self, id data, id response, id error) {
     if (!error && data && response && original_url && is_twitch_hls_url(original_url)) {
         char *text = copy_data_text(data);
         if (text && starts_with(text, "#EXTM3U")) {
-            char *processed = process_manifest(original_url, text, false);
+            char *processed = process_manifest(original_url, text, false, self, &g_protocol_stopped_key);
             output_data = data_from_bytes(processed, strlen(processed));
             rewritten_response = http_response(original_url, imsg0(response, "statusCode"),
                                                "application/vnd.apple.mpegurl",
@@ -1060,9 +1148,12 @@ static id json_value(id object, const char *key) {
 }
 
 static bool fetch_bytes(const char *url, id *data, id *response) {
+    *data = nil;
+    *response = nil;
+    if (!url || !fetch_budget_available()) return false;
     id request = make_internal_request(url, "GET");
     id error = nil;
-    *data = synchronous_request(request, response, &error);
+    *data = fetch_on_worker(request, response, &error);
     bool success = *data && *response && !error && imsg0(*response, "statusCode") >= 200 && imsg0(*response, "statusCode") < 300;
     if (!success) {
         char detail[192];
@@ -1106,7 +1197,7 @@ static bool request_access_token(const char *channel, const char *player_type,
 
     id response = nil;
     id error = nil;
-    id data = synchronous_request(request, &response, &error);
+    id data = fetch_on_worker(request, &response, &error);
     if (!data || error || !response || imsg0(response, "statusCode") != 200) {
         char detail[256];
         snprintf(detail, sizeof(detail), "player=%s status=%ld data=%s error=%s",
@@ -1365,8 +1456,8 @@ static char *fetch_vaft_variant(const char *original_master, const char *channel
     const char *fallback_type = NULL;
     *selected_base_out = NULL;
 
-    for (size_t player_index = 0; player_index < TAS_PLAYER_TYPE_COUNT; player_index++) {
-        for (size_t attempt = 0; attempt < 2; attempt++) {
+    for (size_t player_index = 0; player_index < TAS_PLAYER_TYPE_COUNT && fetch_budget_available(); player_index++) {
+        for (size_t attempt = 0; attempt < 2 && fetch_budget_available(); attempt++) {
             bool was_cached = false;
             char *master_url = NULL;
             char *master = load_backup_master(original_master, channel, stream_ref, player_index,
@@ -1805,7 +1896,7 @@ static char *continuous_manifest(TASStreamRef ref, const char *route_url, const 
     return result ?: strdup(text);
 }
 
-static char *process_manifest(const char *url, const char *playlist, bool custom_scheme) {
+static char *process_manifest_impl(const char *url, const char *playlist, bool custom_scheme) {
     char channel[512];
     channel_from_master_url(url, channel, sizeof(channel));
     if (channel[0]) {
@@ -1874,6 +1965,12 @@ static char *process_manifest(const char *url, const char *playlist, bool custom
             selected = fetch_vaft_variant(stream.master_url, stream.channel, resolution, framerate,
                                           stream.ref, !original_audio_only, &selected_base);
         }
+        if (fetch_cancelled()) {
+            free(selected);
+            free(selected_base);
+            free(stream.master_manifest);
+            return strdup(playlist);
+        }
         if (!selected) {
             selected = strdup(playlist);
             selected_base = strdup(url);
@@ -1902,6 +1999,15 @@ static char *process_manifest(const char *url, const char *playlist, bool custom
     free(selected_base);
     free(stream.master_manifest);
     return rewritten;
+}
+
+static char *process_manifest(const char *url, const char *playlist, bool custom_scheme, id owner, const void *cancel_key) {
+    TASFetchContext context = { owner, cancel_key, monotonic_seconds() + 10.0 };
+    TASFetchContext *previous = g_fetch_context;
+    g_fetch_context = &context;
+    char *result = fetch_cancelled() ? strdup(playlist) : process_manifest_impl(url, playlist, custom_scheme);
+    g_fetch_context = previous;
+    return result;
 }
 
 // Bound playlist processing separately from the URLSession callback queue.
@@ -1964,7 +2070,7 @@ static void loader_complete(id loading_request, const char *url, id data, id res
     if (TPKAdblockEnabledFast() && (contains(url, ".m3u8") || (mime && contains(mime, "mpegurl")))) {
         text = copy_data_text(data);
         if (text && starts_with(text, "#EXTM3U")) {
-            char *processed = process_manifest(url, text, true);
+            char *processed = process_manifest(url, text, true, loading_request, &g_loader_cancelled_key);
             output_data = data_from_bytes(processed, strlen(processed));
             free(processed);
         }
