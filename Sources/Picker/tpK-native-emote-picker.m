@@ -287,11 +287,6 @@ BOOL TPKNativePickerOperationMatches(id operation) {
     return TPKNativePickerEnabled() && PickerChannelID(operation) != nil;
 }
 
-static BOOL PickerMatchesChannel(NSString *channelID, TPKChannelContext *context) {
-    return context.mediaKind == TPKChannelMediaKindLive &&
-           [[NSString stringWithFormat:@"%u", context.channelID] isEqualToString:channelID];
-}
-
 BOOL TPKNativePickerWaitsForCatalog(NSArray *operations, TPKChannelContext *context) {
     if (!operations.count || !TPKNativePickerEnabled()) return NO;
     NSString *channelID = nil;
@@ -300,12 +295,15 @@ BOOL TPKNativePickerWaitsForCatalog(NSArray *operations, TPKChannelContext *cont
         if (channelID) break;
     }
     TPKChannelContext *current = TPKCurrentChannelContext();
-    if (!channelID || (context && !TPKChannelContextIsCurrent(context))) return NO;
-    if (!current) return YES;
-    if (!PickerMatchesChannel(channelID, current)) return NO;
+    if (!channelID || (context && context != current)) return NO;
     TPKEmoteCatalog *catalog = TPKEmoteCatalog.sharedCatalog;
-    TPKEmoteCatalogView *view = catalog.view;
-    if (![view.activeChannelID isEqualToString:channelID]) return YES;
+    TPKEmoteCatalogView *view = [catalog viewForChannelID:channelID];
+    // The existing picker operation carries the requested channel ID even
+    // without a live theatre. Load that room without replacing active playback.
+    if (![view.activeChannelID isEqualToString:channelID]) {
+        [catalog prefetchChannelID:channelID];
+        return YES;
+    }
     for (NSNumber *providerNumber in catalog.providerPriority) {
         TPKEmoteProviderID provider = (TPKEmoteProviderID)providerNumber.integerValue;
         TPKEmoteProviderState state = [view stateForProvider:provider];
@@ -438,7 +436,7 @@ BOOL TPKNativePickerFill(NSMutableDictionary *result, id operation, TPKChannelCo
         return NO;
     }
     TPKChannelContext *current = TPKCurrentChannelContext();
-    if ((context && context != current) || !PickerMatchesChannel(channelID, current)) {
+    if (context && context != current) {
         PickerLogSkip(@"context mismatch");
         return NO;
     }
@@ -482,7 +480,7 @@ BOOL TPKNativePickerFill(NSMutableDictionary *result, id operation, TPKChannelCo
     NSMutableDictionary<NSNumber *, NSMutableArray *> *channelItems = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSNumber *, NSMutableArray *> *globalItems = [NSMutableDictionary dictionary];
     for (NSUInteger attempt = 0; attempt < 4; attempt++) {
-        TPKEmoteCatalogView *view = catalog.view;
+        TPKEmoteCatalogView *view = [catalog viewForChannelID:channelID];
         NSUInteger revision = view.revision;
         BOOL channelMatches = [view.activeChannelID isEqualToString:channelID];
         [channelItems removeAllObjects];
@@ -532,7 +530,7 @@ BOOL TPKNativePickerFill(NSMutableDictionary *result, id operation, TPKChannelCo
         PickerLogSkip(@"no catalog emotes");
         return NO;
     }
-    if (!TPKChannelContextIsCurrent(current) || !TPKNativePickerEnabled()) {
+    if (current != TPKCurrentChannelContext() || !TPKNativePickerEnabled()) {
         PickerLogSkip(@"context changed");
         return NO;
     }
