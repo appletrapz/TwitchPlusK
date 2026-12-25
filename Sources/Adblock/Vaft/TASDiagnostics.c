@@ -776,7 +776,8 @@ static void TPKVAFTInstallURLTaskObservers(void) {
         IMP original = method_getImplementation(method);
         IMP replacement = imp_implementationWithBlock(^id(id session, NSURL *url, id completion) {
             id wrapped = completion;
-            if (TPKVAFTResource(url)) wrapped = tas_diag_segment_completion([NSURLRequest requestWithURL:url], completion);
+            if (TPKVAFTTracingEnabled() && TPKVAFTResource(url))
+                wrapped = tas_diag_segment_completion([NSURLRequest requestWithURL:url], completion);
             id task = ((id (*)(id, SEL, id, id))original)(session, completed, url, wrapped);
             tas_diag_observe_task(task);
             return task;
@@ -804,7 +805,7 @@ void tas_diag_observe_delegate(id delegate) {
             BOOL dataCallback = [name containsString:@"didReceiveData:"];
             IMP replacement = imp_implementationWithBlock(^(id receiver, NSURLSession *session, NSURLSessionTask *task, id value) {
                 @try {
-                    if (TPKVAFTResource(task.originalRequest.URL)) {
+                    if (TPKVAFTTracingEnabled() && TPKVAFTResource(task.originalRequest.URL)) {
                         tas_diag_observe_task(task);
                         @synchronized(task) {
                             if (dataCallback && [value isKindOfClass:NSData.class]) {
