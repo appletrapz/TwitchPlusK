@@ -198,6 +198,18 @@ static void Invalidate(id self, SEL selector) {
     }
 }
 
+// Never cast an arbitrary private method to a fixed native ABI.
+static BOOL RuntimeMethodMatches(Method method, NSUInteger extraArguments, BOOL objectArgument) {
+    if (!method) return NO;
+    const char *types = method_getTypeEncoding(method);
+    if (!types) return NO;
+    NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:types];
+    if (!signature || strcmp(signature.methodReturnType, @encode(void)) != 0 ||
+        signature.numberOfArguments != 2 + extraArguments) return NO;
+    if (objectArgument && strcmp([signature getArgumentTypeAtIndex:2], @encode(id)) != 0) return NO;
+    return YES;
+}
+
 void TPKChatRuntimeSetup(void) {
     TPKChatEmoteAnimationSetup();
     TPKChatUIKitEmoteSizeSetup();
@@ -207,8 +219,12 @@ void TPKChatRuntimeSetup(void) {
         Method start = class_getInstanceMethod(cls, NSSelectorFromString(@"_start"));
         Method load = class_getInstanceMethod(cls, NSSelectorFromString(@"_loadScriptFromSource:"));
         Method invalidate = class_getInstanceMethod(cls, @selector(invalidate));
-        if (!start || !load || !invalidate || !class_getInstanceMethod(cls,
-            @selector(callFunctionOnBufferedRuntimeExecutor:))) return;
+        Method executor = class_getInstanceMethod(cls, @selector(callFunctionOnBufferedRuntimeExecutor:));
+        if (!RuntimeMethodMatches(start, 0, NO) || !RuntimeMethodMatches(load, 1, YES) ||
+            !RuntimeMethodMatches(invalidate, 0, NO) || !RuntimeMethodMatches(executor, 1, NO)) {
+            NativeWarning(@"React runtime lifecycle signatures changed; leaving chat hooks inactive");
+            return;
+        }
         runtimes = [NSHashTable weakObjectsHashTable];
         originalStart = (void (*)(id, SEL))method_setImplementation(start, (IMP)Start);
         originalLoad = (void (*)(id, SEL, id))method_setImplementation(load, (IMP)Load);
