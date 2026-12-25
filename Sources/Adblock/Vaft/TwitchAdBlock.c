@@ -1785,11 +1785,13 @@ static char *process_manifest(const char *url, const char *playlist, bool custom
     char channel[512];
     channel_from_master_url(url, channel, sizeof(channel));
     if (channel[0]) {
-        TASManifestStats stats = manifest_stats(playlist);
-        char detail[768];
-        format_manifest_stats(detail, sizeof(detail), &stats, strlen(playlist), true);
         tas_diag_metric(TAS_DIAG_MASTER_MANIFEST, 1);
-        tas_diag_log_url("MASTER_MANIFEST", url, detail);
+        if (tas_diagnostics_logging_enabled()) {
+            TASManifestStats stats = manifest_stats(playlist);
+            char detail[768];
+            format_manifest_stats(detail, sizeof(detail), &stats, strlen(playlist), true);
+            tas_diag_log_url("MASTER_MANIFEST", url, detail);
+        }
         pthread_mutex_lock(&g_lock);
         TASStreamRef stream_ref = update_stream_master_locked(channel, url, playlist);
         register_variant_routes_locked(stream_ref, url, playlist);
@@ -1801,22 +1803,27 @@ static char *process_manifest(const char *url, const char *playlist, bool custom
     char framerate[64] = "";
     TASStreamSnapshot stream;
     if (!snapshot_stream_for_variant(url, &stream)) {
-        TASManifestStats stats = manifest_stats(playlist);
-        char detail[768];
-        format_manifest_stats(detail, sizeof(detail), &stats, strlen(playlist), false);
         tas_diag_metric(TAS_DIAG_VARIANT_MANIFEST, 1);
         tas_diag_metric(TAS_DIAG_UNMAPPED_VARIANT, 1);
         if (has_ad_markers(playlist)) tas_diag_metric(TAS_DIAG_AD_MANIFEST, 1);
-        tas_diag_log_url("VARIANT_UNMAPPED", url, detail);
+        if (tas_diagnostics_logging_enabled()) {
+            TASManifestStats stats = manifest_stats(playlist);
+            char detail[768];
+            format_manifest_stats(detail, sizeof(detail), &stats, strlen(playlist), false);
+            tas_diag_log_url("VARIANT_UNMAPPED", url, detail);
+        }
         return rewrite_manifest_urls(playlist, url, custom_scheme);
     }
-    TASManifestStats stats = manifest_stats(playlist);
-    char manifest_detail[768];
-    format_manifest_stats(manifest_detail, sizeof(manifest_detail), &stats, strlen(playlist), true);
+    bool has_ads = has_ad_markers(playlist);
     tas_diag_metric(TAS_DIAG_VARIANT_MANIFEST, 1);
-    if (has_ad_markers(playlist)) tas_diag_metric(TAS_DIAG_AD_MANIFEST, 1);
-    tas_diag_log_url(has_ad_markers(playlist) ? "VARIANT_AD_MARKED" : "VARIANT_MANIFEST",
-                     url, manifest_detail);
+    if (has_ads) tas_diag_metric(TAS_DIAG_AD_MANIFEST, 1);
+    if (tas_diagnostics_logging_enabled()) {
+        TASManifestStats stats = manifest_stats(playlist);
+        char manifest_detail[768];
+        format_manifest_stats(manifest_detail, sizeof(manifest_detail), &stats, strlen(playlist), true);
+        tas_diag_log_url(has_ads ? "VARIANT_AD_MARKED" : "VARIANT_MANIFEST",
+                         url, manifest_detail);
+    }
     bool original_audio_only = false;
     variant_metadata(stream.master_manifest, stream.master_url, url,
                      resolution, sizeof(resolution), framerate, sizeof(framerate), &original_audio_only);
@@ -1824,7 +1831,7 @@ static char *process_manifest(const char *url, const char *playlist, bool custom
     char *selected = NULL;
     char *selected_base = NULL;
     bool filtered = false;
-    if (has_ad_markers(playlist)) {
+    if (has_ads) {
         if (stream.backup_variant_url[0] && time(NULL) - stream.backup_created < 600) {
             id backup_data = nil;
             id backup_response = nil;
