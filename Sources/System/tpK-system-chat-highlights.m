@@ -316,7 +316,7 @@ BOOL TPKChatResponseComplete(NSURLSession *session, NSURLSessionTask *task, NSEr
             objc_setAssociatedObject(task, &kSevenTVGQLBufferKey, NSNull.null, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     }
-    if (![self isKindOfClass:NSClassFromString(@"Apollo.URLSessionClient")]) TPKAutoClaimReceiveData(task, data);
+    if (![self isKindOfClass:(NSClassFromString(@"Apollo.URLSessionClient") ?: NSClassFromString(@"_TtC6Apollo16URLSessionClient"))]) TPKAutoClaimReceiveData(task, data);
     BOOL buffered = TPKChatResponseReceive(task, data, NO, ^(NSData *prefix) {
         [self tpk_highlightSession:session dataTask:task didReceiveData:prefix];
     });
@@ -338,7 +338,7 @@ BOOL TPKChatResponseComplete(NSURLSession *session, NSURLSessionTask *task, NSEr
             }
         }
     }
-    if (![self isKindOfClass:NSClassFromString(@"Apollo.URLSessionClient")]) TPKAutoClaimCompleteTask(task, error);
+    if (![self isKindOfClass:(NSClassFromString(@"Apollo.URLSessionClient") ?: NSClassFromString(@"_TtC6Apollo16URLSessionClient"))]) TPKAutoClaimCompleteTask(task, error);
     if (TPKChatResponseComplete(session, task, error, NO, ^(NSData *data) {
         [self tpk_highlightSession:session dataTask:(NSURLSessionDataTask *)task didReceiveData:data];
     }, ^{
