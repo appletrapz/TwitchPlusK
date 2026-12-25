@@ -357,7 +357,7 @@ static UIFont *TPKPaintFont(NSString *family, double size, NSString *weightText)
     return font ?: [UIFont systemFontOfSize:size weight:weight];
 }
 
-static char tpkMaskKey, tpkPictureKey, tpkBoxKey;
+static char tpkMaskKey, tpkPictureKey, tpkBoxKey, tpkPictureIdentityKey;
 static void (*tpkOriginalSetIdentifier)(id, SEL, NSString *);
 static NSCache<NSString *, UIImage *> *tpkMaskImages;
 static NSHashTable<UIView *> *tpkMaskedViews;
@@ -492,12 +492,18 @@ static void TPKShowPicture(UIView *view, TPKPaintPicture *picture, CGRect box) {
         layer.contentsGravity = kCAGravityResize;
         objc_setAssociatedObject(view, &tpkPictureKey, layer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    BOOL samePicture = objc_getAssociatedObject(layer, &tpkPictureIdentityKey) == picture;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    layer.frame = box;
-    layer.contents = picture.frames.firstObject;
+    if (!CGRectEqualToRect(layer.frame, box)) layer.frame = box;
+    if (!samePicture) layer.contents = picture.frames.firstObject;
     if (layer.superlayer != view.layer) [view.layer addSublayer:layer];
     else if (view.layer.sublayers.lastObject != layer) { [layer removeFromSuperlayer]; [view.layer addSublayer:layer]; }
+    if (samePicture && (picture.frames.count <= 1 || [layer animationForKey:@"tpkPaint"])) {
+        [CATransaction commit];
+        return;
+    }
+    objc_setAssociatedObject(layer, &tpkPictureIdentityKey, picture, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [layer removeAnimationForKey:@"tpkPaint"];
     if (picture.frames.count > 1) {
         CAKeyframeAnimation *animation = [CAKeyframeAnimation animationWithKeyPath:@"contents"];
