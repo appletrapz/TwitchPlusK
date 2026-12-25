@@ -413,7 +413,7 @@ static BOOL InstallGraphQLDelegates(void) {
                 @selector(tpk_vodTKSession:dataTask:didReceiveData:), @selector(tpk_vodTKSession:task:didCompleteWithError:));
         }
         if (!apolloInstalled) {
-            Class apollo = NSClassFromString(@"Apollo.URLSessionClient");
+            Class apollo = (NSClassFromString(@"Apollo.URLSessionClient") ?: NSClassFromString(@"_TtC6Apollo16URLSessionClient"));
             apolloInstalled = InstallDelegate(apollo, @selector(tpk_apolloURLSession:dataTask:didReceiveData:),
                 @selector(tpk_apolloURLSession:task:didCompleteWithError:));
             if (apolloInstalled) TPKChatHighlightsInstallApollo(apollo);
