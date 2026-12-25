@@ -443,11 +443,14 @@ NSURLSessionDataTask *TPKAdblockCreateConnectTaskWithCompletionIfNeeded(
     NSMutableURLRequest *tunneled = request.mutableCopy;
     // Empêcher VAFT de réintercepter la requête et de contourner le proxy.
     [tunneled setValue:@"1" forHTTPHeaderField:@"X-TAS-Internal"];
-    NSURLSessionDataTask *task = [proxySession dataTaskWithRequest:tunneled
-                                                 completionHandler:completion ? ^(NSData *data, NSURLResponse *response, NSError *error) {
-        @try { completion(data, response, error); }
-        @finally { [proxySession finishTasksAndInvalidate]; }
-    } : nil];
+    void (^handler)(NSData *, NSURLResponse *, NSError *) = nil;
+    if (completion) {
+        handler = ^(NSData *data, NSURLResponse *response, NSError *error) {
+            @try { completion(data, response, error); }
+            @finally { [proxySession finishTasksAndInvalidate]; }
+        };
+    }
+    NSURLSessionDataTask *task = [proxySession dataTaskWithRequest:tunneled completionHandler:handler];
     [threadDictionary removeObjectForKey:TPKAdblockProxyDispatchGuard];
     if (task) {
         objc_setAssociatedObject(task, &TPKAdblockProxySessionAssociationKey,
