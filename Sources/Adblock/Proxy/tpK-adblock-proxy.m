@@ -167,101 +167,84 @@ void TPKAdblockInvalidateProxyDetectionCache(void) {
 }
 
 static NSString *TPKAdblockProxyCacheKey(NSURL *url) {
-    return [NSString stringWithFormat:@"%@://%@:%@", url.scheme ?: @"http",
-            url.host ?: @"?", url.port ?: @80];
+    return url.absoluteString ?: @"";
 }
 
-// Réessayer les sondes négatives ; conserver les détections positives.
+// Negative and failed detections expire; requests never wait for a probe.
 static const NSTimeInterval kTPKProxyNegativeCacheTTL = 60.0;
 
-static BOOL TPKAdblockCachedDetection(NSMutableDictionary *cache, dispatch_semaphore_t lock,
-                                      NSString *key, BOOL *outValue) {
+static BOOL TPKAdblockProbeCapability(NSURL *proxyURL, BOOL prefix) {
+    if (!proxyURL.host.length) return NO;
+    TPKAdblockInitializeProxyLuminousCache();
+    NSMutableDictionary *cache = prefix ? tpk_proxyPrefixCache : tpk_proxyLuminousCache;
+    dispatch_semaphore_t lock = prefix ? tpk_proxyPrefixCacheLock : tpk_proxyLuminousCacheLock;
+    NSString *key = TPKAdblockProxyCacheKey(proxyURL);
+    NSString *host = proxyURL.host.lowercaseString;
+    // Built-in endpoints have a known protocol. Custom endpoints retain the
+    // existing CONNECT/direct fallback while their first probe is pending.
+    BOOL assumed = prefix
+        ? [@[@"proxy4.rte.net.ru", @"proxy5.rte.net.ru", @"proxy6.rte.net.ru", @"proxy7.rte.net.ru"] containsObject:host]
+        : [@[@"eu.luminous.dev", @"eu2.luminous.dev"] containsObject:host];
     dispatch_semaphore_wait(lock, DISPATCH_TIME_FOREVER);
     NSDictionary *entry = cache[key];
-    dispatch_semaphore_signal(lock);
-    if (![entry isKindOfClass:NSDictionary.class]) return NO;
-    BOOL value = [entry[@"v"] boolValue];
-    if (!value &&
-        CFAbsoluteTimeGetCurrent() - [entry[@"t"] doubleValue] >= kTPKProxyNegativeCacheTTL) {
-        return NO;
+    if (entry) {
+        BOOL pending = [entry[@"pending"] boolValue];
+        BOOL value = [entry[@"v"] boolValue];
+        if (pending || value || CFAbsoluteTimeGetCurrent() - [entry[@"t"] doubleValue] < kTPKProxyNegativeCacheTTL) {
+            dispatch_semaphore_signal(lock);
+            return value;
+        }
     }
-    if (outValue) *outValue = value;
-    return YES;
-}
-
-static void TPKAdblockStoreDetection(NSMutableDictionary *cache, dispatch_semaphore_t lock,
-                                     NSString *key, BOOL value) {
-    NSDictionary *entry = @{@"v": @(value), @"t": @(CFAbsoluteTimeGetCurrent())};
-    dispatch_semaphore_wait(lock, DISPATCH_TIME_FOREVER);
-    cache[key] = entry;
+    // Use entry identity so a late completion cannot restore an invalidated cache.
+    NSDictionary *ticket = @{@"pending": @YES, @"v": @(assumed), @"t": @(CFAbsoluteTimeGetCurrent())};
+    cache[key] = ticket;
     dispatch_semaphore_signal(lock);
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSURL *probeURL;
+        if (prefix) {
+            NSString *base = proxyURL.absoluteString ?: @"";
+            if (![base hasSuffix:@"/"]) base = [base stringByAppendingString:@"/"];
+            probeURL = [NSURL URLWithString:[base stringByAppendingString:@"https://google.com"]];
+        } else {
+            probeURL = [proxyURL URLByAppendingPathComponent:@"ping"];
+        }
+        void (^finish)(BOOL) = ^(BOOL value) {
+            dispatch_semaphore_wait(lock, DISPATCH_TIME_FOREVER);
+            if (cache[key] == ticket)
+                cache[key] = @{@"v": @(value), @"t": @(CFAbsoluteTimeGetCurrent())};
+            dispatch_semaphore_signal(lock);
+        };
+        if (!probeURL) { finish(NO); return; }
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:probeURL];
+        request.timeoutInterval = 3.0;
+        request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        NSString *authorization = TPKAdblockBasicAuthHeader(proxyURL);
+        if (authorization) [request setValue:authorization forHTTPHeaderField:@"Authorization"];
+        NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+        config.timeoutIntervalForRequest = 3.0;
+        config.timeoutIntervalForResource = 4.0;
+        config.URLCredentialStorage = nil;
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
+        NSURLSessionDataTask *task = [session dataTaskWithRequest:request
+            completionHandler:^(__unused NSData *data, NSURLResponse *response, NSError *error) {
+                NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
+                    ? ((NSHTTPURLResponse *)response).statusCode : -1;
+                finish(!error && (prefix ? status >= 200 && status < 300 : status == 200));
+                [session finishTasksAndInvalidate];
+            }];
+        if (task) [task resume];
+        else { finish(NO); [session invalidateAndCancel]; }
+    });
+    return assumed;
 }
 
 static BOOL TPKAdblockProxyIsLuminousV1(NSURL *proxyURL) {
-    TPKAdblockInitializeProxyLuminousCache();
-    NSString *key = TPKAdblockProxyCacheKey(proxyURL);
-    BOOL knownValue = NO;
-    if (TPKAdblockCachedDetection(tpk_proxyLuminousCache, tpk_proxyLuminousCacheLock,
-                                  key, &knownValue)) return knownValue;
-
-    __block NSInteger statusCode = -1;
-    dispatch_semaphore_t completed = dispatch_semaphore_create(0);
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
-                                    [proxyURL URLByAppendingPathComponent:@"ping"]];
-    request.timeoutInterval = 3.0;
-    NSString *authorization = TPKAdblockBasicAuthHeader(proxyURL);
-    if (authorization) [request setValue:authorization forHTTPHeaderField:@"Authorization"];
-    [[NSURLSession.sharedSession dataTaskWithRequest:request
-        completionHandler:^(__unused NSData *data, NSURLResponse *response, __unused NSError *error) {
-            if ([response isKindOfClass:NSHTTPURLResponse.class])
-                statusCode = ((NSHTTPURLResponse *)response).statusCode;
-            dispatch_semaphore_signal(completed);
-        }] resume];
-    dispatch_semaphore_wait(completed,
-        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3500 * NSEC_PER_MSEC)));
-    BOOL luminous = statusCode == 200;
-    TPKAdblockStoreDetection(tpk_proxyLuminousCache, tpk_proxyLuminousCacheLock,
-                             key, luminous);
-    os_log(OS_LOG_DEFAULT, "[TPK-Adblock] proxy %{public}@ luminous=%d",
-           proxyURL.host ?: @"?", luminous);
-    return luminous;
+    return TPKAdblockProbeCapability(proxyURL, NO);
 }
 
 BOOL TPKAdblockProxyIsPrefixStyle(NSURL *proxyURL) {
-    if (!proxyURL.host.length) return NO;
-    TPKAdblockInitializeProxyLuminousCache();
-    NSString *key = TPKAdblockProxyCacheKey(proxyURL);
-    BOOL knownValue = NO;
-    if (TPKAdblockCachedDetection(tpk_proxyPrefixCache, tpk_proxyPrefixCacheLock,
-                                  key, &knownValue)) return knownValue;
-
-    NSString *base = proxyURL.absoluteString ?: @"";
-    if (![base hasSuffix:@"/"]) base = [base stringByAppendingString:@"/"];
-    NSURL *probeURL = [NSURL URLWithString:
-        [base stringByAppendingString:@"https://google.com"]];
-    BOOL prefix = NO;
-    if (probeURL) {
-        __block NSInteger statusCode = -1;
-        dispatch_semaphore_t completed = dispatch_semaphore_create(0);
-        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:probeURL];
-        request.timeoutInterval = 3.0;
-        NSString *authorization = TPKAdblockBasicAuthHeader(proxyURL);
-        if (authorization) [request setValue:authorization forHTTPHeaderField:@"Authorization"];
-        [[NSURLSession.sharedSession dataTaskWithRequest:request
-            completionHandler:^(__unused NSData *data, NSURLResponse *response, __unused NSError *error) {
-                if ([response isKindOfClass:NSHTTPURLResponse.class])
-                    statusCode = ((NSHTTPURLResponse *)response).statusCode;
-                dispatch_semaphore_signal(completed);
-            }] resume];
-        dispatch_semaphore_wait(completed,
-            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3500 * NSEC_PER_MSEC)));
-        prefix = statusCode >= 200 && statusCode < 300;
-    }
-    TPKAdblockStoreDetection(tpk_proxyPrefixCache, tpk_proxyPrefixCacheLock,
-                             key, prefix);
-    os_log(OS_LOG_DEFAULT, "[TPK-Adblock] proxy %{public}@ prefix=%d",
-           proxyURL.host ?: @"?", prefix);
-    return prefix;
+    return TPKAdblockProbeCapability(proxyURL, YES);
 }
 
 static NSURL *TPKAdblockRewriteURLThroughPrefixProxy(NSURL *URL, NSURL *proxyURL) {
