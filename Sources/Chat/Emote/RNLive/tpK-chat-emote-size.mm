@@ -17,9 +17,17 @@ public:
 static const char *sizeAdapter = R"TPKSIZE(
 (function () {
   if (globalThis.__TPKEmoteSize) return true;
-  const emotes = __r(3937), reactModule = __r(74), React = reactModule.default || reactModule;
-  const original = emotes.EmotePart;
-  if (typeof original !== 'function' || typeof React.cloneElement !== 'function') return false;
+  const find = globalThis.__TPKFindModule;
+  if (typeof find !== 'function') return false;
+  const emotes = find('EmotePart', 3937, m => typeof m.EmotePart === 'function' &&
+    Object.getOwnPropertyDescriptor(m, 'EmotePart')?.writable === true);
+  const reactModule = find('React', 74, m => {
+    const r = m.default || m;
+    return ['cloneElement', 'createElement', 'isValidElement', 'useReducer', 'useEffect']
+      .every(name => typeof r[name] === 'function');
+  });
+  if (!emotes || !reactModule) return false;
+  const React = reactModule.default || reactModule, original = emotes.EmotePart;
   const listeners = new Set(), dimensions = new Map();
   let height = __TPKEmoteHeight();
   function sized(props) {
