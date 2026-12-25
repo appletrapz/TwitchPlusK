@@ -14,9 +14,6 @@ static dispatch_semaphore_t tpk_proxyLuminousCacheLock;
 static NSMutableDictionary<NSString *, NSDictionary *> *tpk_proxyPrefixCache;
 static dispatch_semaphore_t tpk_proxyPrefixCacheLock;
 
-static NSString *tpk_lastTwitchRawAuthToken;
-static NSObject *tpk_authTokenLock;
-
 static void TPKAdblockInitializeProxyLuminousCache(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -24,43 +21,7 @@ static void TPKAdblockInitializeProxyLuminousCache(void) {
         tpk_proxyLuminousCacheLock = dispatch_semaphore_create(1);
         tpk_proxyPrefixCache = [NSMutableDictionary dictionary];
         tpk_proxyPrefixCacheLock = dispatch_semaphore_create(1);
-        tpk_authTokenLock = [NSObject new];
     });
-}
-
-static NSString *TPKAdblockRawTokenFromAuthHeader(NSString *value) {
-    NSString *trimmed = [value stringByTrimmingCharactersInSet:
-        NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (!trimmed.length) return nil;
-    NSRange separator = [trimmed rangeOfCharacterFromSet:
-        NSCharacterSet.whitespaceCharacterSet];
-    NSString *credential = nil;
-    if (separator.location == NSNotFound) {
-        credential = trimmed;
-    } else {
-        NSString *scheme = [trimmed substringToIndex:separator.location];
-        if ([scheme caseInsensitiveCompare:@"OAuth"] != NSOrderedSame &&
-            [scheme caseInsensitiveCompare:@"Bearer"] != NSOrderedSame) return nil;
-        credential = [[trimmed substringFromIndex:separator.location + 1]
-            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-    }
-    return credential.length ? credential : nil;
-}
-
-static void TPKAdblockNoteTwitchAuthHeader(NSString *value) {
-    NSString *raw = TPKAdblockRawTokenFromAuthHeader(value);
-    if (!raw.length) return;
-    TPKAdblockInitializeProxyLuminousCache();
-    @synchronized (tpk_authTokenLock) {
-        tpk_lastTwitchRawAuthToken = [raw copy];
-    }
-}
-
-static NSString *TPKAdblockCachedTwitchAuthToken(void) {
-    TPKAdblockInitializeProxyLuminousCache();
-    @synchronized (tpk_authTokenLock) {
-        return tpk_lastTwitchRawAuthToken;
-    }
 }
 
 @interface TPKAdblockProxyAuthDelegate : NSObject <NSURLSessionDelegate, NSURLSessionTaskDelegate>
@@ -382,13 +343,6 @@ static NSArray<NSString *> *TPKAdblockProxyEffectiveAddressesForMethod(void) {
 NSURLRequest *TPKAdblockPrepareRequest(NSURLRequest *request, BOOL *blocked) {
     if (blocked) *blocked = NO;
 
-    if (request) {
-        NSString *sniffHost = request.URL.host.lowercaseString;
-        if ([sniffHost isEqualToString:@"gql.twitch.tv"]) {
-            NSString *authHeader = [request valueForHTTPHeaderField:@"Authorization"];
-            if (authHeader.length) TPKAdblockNoteTwitchAuthHeader(authHeader);
-        }
-    }
     if (!request || !TPKAdblockIsEnabled() || TPKAdblockIsInternalProxyDispatch())
         return request;
     if (TPKAdblockIsAdHost(request.URL.host)) {
