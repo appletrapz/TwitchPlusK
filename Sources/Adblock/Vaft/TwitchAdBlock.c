@@ -1977,6 +1977,7 @@ static id asset_init(id self, SEL command, id url, id options) {
     dispatch_queue_t queue = dispatch_queue_create("dev.tas.hls-loader", DISPATCH_QUEUE_SERIAL);
     ((void (*)(id, SEL, id, dispatch_queue_t))objc_msgSend)(
         loader, sel_registerName("setDelegate:queue:"), delegate, queue);
+    dispatch_release(queue);
     objc_setAssociatedObject(asset, &g_association_key, delegate, 1);
     objc_release(delegate);
     return asset;
