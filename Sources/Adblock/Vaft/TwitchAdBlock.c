@@ -5,6 +5,7 @@
 #include <dispatch/dispatch.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -157,6 +158,8 @@ typedef struct {
 
 static TASAdSegment g_ad_segments[TAS_MAX_AD_SEGMENTS];
 static size_t g_next_ad_segment;
+static pthread_mutex_t g_ad_segment_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_long g_ad_segment_last_seen;
 
 static char g_association_key;
 static char g_protocol_task_key, g_protocol_stopped_key, g_protocol_completed_key;
@@ -297,9 +300,13 @@ static bool is_twitch_hls_url(const char *url) {
 }
 
 static bool is_cached_ad_segment(const char *url) {
+    if (!url || !*url) return false;
     bool found = false;
     time_t now = time(NULL);
-    pthread_mutex_lock(&g_lock);
+    time_t newest = (time_t)atomic_load_explicit(&g_ad_segment_last_seen, memory_order_acquire);
+    // Ordinary requests must not contend with playlist/stream state when the cache is idle.
+    if (!newest || now - newest > 120) return false;
+    pthread_mutex_lock(&g_ad_segment_lock);
     for (size_t i = 0; i < TAS_MAX_AD_SEGMENTS; i++) {
         if (g_ad_segments[i].created && now - g_ad_segments[i].created > 120) {
             g_ad_segments[i].url[0] = '\0';
@@ -307,9 +314,10 @@ static bool is_cached_ad_segment(const char *url) {
         }
         if (g_ad_segments[i].url[0] && strcmp(g_ad_segments[i].url, url) == 0) {
             found = true;
+            break;
         }
     }
-    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_unlock(&g_ad_segment_lock);
     return found;
 }
 
@@ -326,11 +334,12 @@ static void remember_ad_segment(const char *base_url, const char *segment_url) {
         free(absolute);
         return;
     }
-    pthread_mutex_lock(&g_lock);
+    pthread_mutex_lock(&g_ad_segment_lock);
     size_t index = g_next_ad_segment++ % TAS_MAX_AD_SEGMENTS;
     copy_string(g_ad_segments[index].url, sizeof(g_ad_segments[index].url), absolute);
     g_ad_segments[index].created = time(NULL);
-    pthread_mutex_unlock(&g_lock);
+    atomic_store_explicit(&g_ad_segment_last_seen, (long)g_ad_segments[index].created, memory_order_release);
+    pthread_mutex_unlock(&g_ad_segment_lock);
     free(absolute);
 }
 
