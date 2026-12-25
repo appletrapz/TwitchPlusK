@@ -815,6 +815,8 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
 - (void)loadChannelProvidersLocked:(NSString *)twitchID;
 @property (nonatomic) BOOL providersNeeded;
 @property (atomic, strong, nullable) TPKEmoteCatalogView *cachedView;
+@property (atomic, copy) NSDictionary<NSString *, TPKEmoteCatalogView *> *roomViews;
+- (void)ensureRoomLocked:(NSString *)channelID;
 @property (nonatomic) NSUInteger epoch;
 @property (nonatomic) NSUInteger revision;
 @property (nonatomic) BOOL favoritesLoaded;
@@ -842,7 +844,7 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
         _favoriteKeys = [NSMutableArray array];
         _favoriteMetadata = [NSMutableDictionary dictionary];
         _providersNeeded = [self providerFeaturesEnabled];
-        [self viewLocked];
+        [self invalidateViewLocked];
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
         [center addObserver:self selector:@selector(providerPreferencesChanged:) name:NSUserDefaultsDidChangeNotification object:nil];
         [center addObserver:self selector:@selector(providerPreferencesChanged:) name:TPKChatAppearanceConfigDidChangeNotification object:nil];
@@ -867,9 +869,18 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
 - (void)invalidateViewLocked {
     self.revision++;
     // Build on the state queue and publish a complete immutable snapshot atomically.
-    self.cachedView = [[TPKEmoteCatalogView alloc] initWithRevision:self.revision
-        activeChannel:self.activeChannelID channelScopes:self.channelScopes
-        globalScopes:self.globalScopes priority:self.providerPriority];
+    NSMutableDictionary *views = [NSMutableDictionary dictionary];
+    // The existing recent-channel bound also bounds these immutable snapshots.
+    NSMutableArray *channels = [self.recentChannels mutableCopy];
+    if (self.activeChannelID.length && ![channels containsObject:self.activeChannelID]) [channels addObject:self.activeChannelID];
+    [channels addObject:@""];
+    for (NSString *channel in channels) {
+        views[channel] = [[TPKEmoteCatalogView alloc] initWithRevision:self.revision
+            activeChannel:channel channelScopes:self.channelScopes
+            globalScopes:self.globalScopes priority:self.providerPriority];
+    }
+    self.roomViews = views.copy;
+    self.cachedView = views[self.activeChannelID ?: @""] ?: views[@""];
 }
 
 - (TPKEmoteCatalogView *)viewLocked {
@@ -883,6 +894,22 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
 
 - (TPKEmoteCatalogView *)view {
     return self.cachedView;
+}
+
+- (TPKEmoteCatalogView *)viewForChannelID:(NSString *)channelID {
+    NSDictionary *views = self.roomViews;
+    return views[channelID ?: @""] ?: views[@""];
+}
+
+- (void)prefetchChannelID:(NSString *)channelID {
+    if (!channelID.length || channelID.length > 10 ||
+        [channelID rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location != NSNotFound) return;
+    dispatch_async(self.stateQueue, ^{
+        if (![self providerFeaturesEnabled]) return;
+        [self ensureRoomLocked:channelID];
+        for (NSNumber *provider in self.providerPriority)
+            [self beginProvider:(TPKEmoteProviderID)provider.integerValue global:NO channel:channelID];
+    });
 }
 
 - (NSArray<TPKEmoteDescriptor *> *)allEmotesForProvider:(TPKEmoteProviderID)provider {
@@ -940,7 +967,7 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
 
 - (BOOL)requestIsCurrentLocked:(TPKCatalogRequest *)request {
     if (self.requests[request.key] != request || request.epoch != self.epoch) return NO;
-    if (!request.global && ![self.activeChannelID isEqualToString:request.scope]) return NO;
+    if (!request.global && ![self.recentChannels containsObject:request.scope]) return NO;
     return YES;
 }
 
@@ -1017,7 +1044,7 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
 }
 
 - (void)beginRequest:(TPKCatalogRequest *)request {
-    if (!request.url || (!request.global && ![self.activeChannelID isEqualToString:request.scope])) return;
+    if (!request.url || (!request.global && ![self.recentChannels containsObject:request.scope])) return;
     if (self.requests[request.key]) return;
     TPKCatalogScopeEntry *entry = [self scopeEntryLocked:request.provider
         global:request.global channel:request.global ? nil : request.scope create:YES];
@@ -1125,9 +1152,21 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
 - (void)evictOldChannelsLocked {
     while (self.recentChannels.count > TPKMaximumRecentChannels) {
         NSString *evicted = self.recentChannels.lastObject;
-        [self.recentChannels removeLastObject];
+        if ([evicted isEqualToString:self.activeChannelID]) {
+            evicted = self.recentChannels[self.recentChannels.count - 2];
+        }
+        [self.recentChannels removeObject:evicted];
+        [self cancelRequestsForChannel:evicted];
         [self.channelScopes removeObjectForKey:evicted];
     }
+}
+
+- (void)ensureRoomLocked:(NSString *)channelID {
+    BOOL newRoom = ![self.recentChannels containsObject:channelID];
+    [self.recentChannels removeObject:channelID];
+    [self.recentChannels insertObject:channelID atIndex:0];
+    [self evictOldChannelsLocked];
+    if (newRoom) [self invalidateViewLocked];
 }
 
 - (BOOL)providerFeaturesEnabled {
@@ -1182,9 +1221,7 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
             [self cancelRequestsForChannel:oldChannel];
             self.activeChannelID = [twitchID copy];
         }
-        [self.recentChannels removeObject:twitchID];
-        [self.recentChannels insertObject:twitchID atIndex:0];
-        [self evictOldChannelsLocked];
+        [self ensureRoomLocked:twitchID];
         if (changed) {
             [self invalidateViewLocked];
             for (NSNumber *provider in self.providerPriority)
