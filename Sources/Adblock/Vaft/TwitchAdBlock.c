@@ -174,6 +174,7 @@ static Class g_loader_class;
 
 static char *absolute_url(const char *base, const char *relative);
 static char *process_manifest(const char *url, const char *playlist, bool custom_scheme);
+static id manifest_worker_queue(void);
 
 static void copy_string(char *destination, size_t capacity, const char *source) {
     if (!destination || capacity == 0) return;
@@ -654,8 +655,21 @@ static void protocol_start_loading(id self, SEL command) {
         id task = ((id (*)(id, SEL, id, id))objc_msgSend)(session,
             sel_registerName("dataTaskWithRequest:completionHandler:"), request,
             (id)^(id data, id response, id error) {
-                protocol_complete(held, data, response, error);
-                objc_release(held);
+                // A backup lookup can block; never perform it on the shared session's delegate queue.
+                const char *url = utf8(msg0(msg0(msg0(held, "request"), "URL"), "absoluteString"));
+                if (!error && data && response && is_twitch_hls_url(url)) {
+                    id held_data = objc_retain(data);
+                    id held_response = objc_retain(response);
+                    vmsg1(manifest_worker_queue(), "addOperationWithBlock:", (id)^{
+                        protocol_complete(held, held_data, held_response, nil);
+                        objc_release(held_data);
+                        objc_release(held_response);
+                        objc_release(held);
+                    });
+                } else {
+                    protocol_complete(held, data, response, error);
+                    objc_release(held);
+                }
             });
         if (task) {
             objc_setAssociatedObject(self, &g_protocol_task_key, task, 1);
