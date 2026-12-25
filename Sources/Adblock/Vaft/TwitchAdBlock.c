@@ -164,7 +164,7 @@ static atomic_long g_ad_segment_last_seen;
 
 static char g_association_key;
 static char g_protocol_task_key, g_protocol_stopped_key, g_protocol_completed_key;
-static char g_loader_task_key, g_loader_cancelled_key, g_loader_finished_key;
+static char g_loader_task_key, g_loader_cancelled_key, g_loader_finished_key, g_loader_processing_key;
 static id g_protocol_session;
 static IMP g_original_asset_init;
 static IMP g_original_default_configuration;
@@ -2012,7 +2012,7 @@ static char *process_manifest(const char *url, const char *playlist, bool custom
     TASFetchContext context = { owner, cancel_key, monotonic_seconds() + 10.0 };
     TASFetchContext *previous = g_fetch_context;
     g_fetch_context = &context;
-    char *result = fetch_cancelled() ? strdup(playlist) : process_manifest_impl(url, playlist, custom_scheme);
+    char *result = fetch_cancelled() ? (custom_scheme ? rewrite_manifest_urls(playlist, url, false) : strdup(playlist)) : process_manifest_impl(url, playlist, custom_scheme);
     g_fetch_context = previous;
     return result;
 }
@@ -2037,8 +2037,12 @@ static bool loader_stopped(id loading_request) {
 
 static void loader_complete(id loading_request, const char *url, id data, id response, id error) {
     objc_sync_enter(loading_request);
-    bool stopped = loader_stopped(loading_request);
-    objc_setAssociatedObject(loading_request, &g_loader_task_key, nil, 1);
+    bool stopped = loader_stopped(loading_request) || objc_getAssociatedObject(loading_request, &g_loader_processing_key);
+    if (!stopped) {
+        // Keep the request reserved during manifest processing and delivery.
+        objc_setAssociatedObject(loading_request, &g_loader_processing_key, nsstr("processing"), 1);
+        objc_setAssociatedObject(loading_request, &g_loader_task_key, nil, 1);
+    }
     objc_sync_exit(loading_request);
     if (stopped) return;
 
@@ -2074,7 +2078,7 @@ static void loader_complete(id loading_request, const char *url, id data, id res
     }
     char *text = NULL;
     id output_data = data;
-    if (TPKAdblockEnabledFast() && (contains(url, ".m3u8") || (mime && contains(mime, "mpegurl")))) {
+    if (contains(url, ".m3u8") || (mime && contains(mime, "mpegurl"))) {
         text = copy_data_text(data);
         if (text && starts_with(text, "#EXTM3U")) {
             char *processed = process_manifest(url, text, true, loading_request, &g_loader_cancelled_key);
@@ -2144,6 +2148,12 @@ static BOOL loader_wait(id self, SEL command, id resource_loader, id loading_req
         tas_diag_log_url("HLS_REQUEST", url, "transport=AVAssetResourceLoader");
     }
 
+    objc_sync_enter(loading_request);
+    bool already_handled = loader_stopped(loading_request) || objc_getAssociatedObject(loading_request, &g_loader_task_key) ||
+        objc_getAssociatedObject(loading_request, &g_loader_processing_key);
+    objc_sync_exit(loading_request);
+    if (already_handled) { free(url); return YES; }
+
     if (TPKAdblockEnabledFast() && is_cached_ad_segment(url)) {
         tas_diag_metric(TAS_DIAG_SYNTHETIC_SEGMENT, 1);
         tas_diag_log_url("SYNTHETIC_SEGMENT", url, "transport=AVAssetResourceLoader");
@@ -2162,7 +2172,8 @@ static BOOL loader_wait(id self, SEL command, id resource_loader, id loading_req
     vmsg2(network_request, "setValue:forHTTPHeaderField:", nsstr("1"), nsstr(TAS_INTERNAL_HEADER));
 
     objc_sync_enter(loading_request);
-    if (loader_stopped(loading_request) || objc_getAssociatedObject(loading_request, &g_loader_task_key)) {
+    if (loader_stopped(loading_request) || objc_getAssociatedObject(loading_request, &g_loader_task_key) ||
+        objc_getAssociatedObject(loading_request, &g_loader_processing_key)) {
         objc_sync_exit(loading_request);
         objc_release(network_request);
         free(url);
