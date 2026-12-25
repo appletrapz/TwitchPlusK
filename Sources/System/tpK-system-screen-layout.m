@@ -42,7 +42,6 @@ static CGAffineTransform s_tpkAppliedTransform;
 static BOOL s_tpkKeyboardVisible;
 static CGFloat s_tpkKBTop;
 static BOOL s_tpkKBDocked;
-static IMP s_tpkOrigVideoLayout;
 
 static BOOL tpk_layerIsVideo(CALayer *layer) {
     if (!layer) return NO;
@@ -197,8 +196,7 @@ static void tpk_updateLandscape(BOOL animated, double duration) {
     }
 }
 
-static void tpk_videoLayoutSubviews(UIView *self, SEL _cmd) {
-    ((void (*)(id, SEL))s_tpkOrigVideoLayout)(self, _cmd);
+static void tpk_videoDidLayout(UIView *self) {
     // Avoid a full window traversal for detached views or ordinary portrait layout.
     UIWindow *window = self.window;
     if (!s_tpkAdjustedVideo &&
@@ -219,14 +217,24 @@ static void tpk_hookVideoClass(Class cls) {
     SEL sel = @selector(layoutSubviews);
     Method method = class_getInstanceMethod(cls, sel);
     if (!method) return;
-    IMP current = method_getImplementation(method);
-    if (current == (IMP)tpk_videoLayoutSubviews) return;
+    IMP original = method_getImplementation(method);
+
+    // A subclass can inherit an already installed hook. Never wrap it again.
+    static NSMutableSet<NSValue *> *installed;
+    if (!installed) installed = [NSMutableSet new];
+    if ([installed containsObject:[NSValue valueWithPointer:(const void *)original]]) return;
+
+    // Capture the original per class; a shared IMP is unsafe for multiple
+    // player subclasses, especially when their overrides call super.
+    IMP replacement = imp_implementationWithBlock(^(UIView *view) {
+        ((void (*)(id, SEL))original)(view, sel);
+        tpk_videoDidLayout(view);
+    });
     const char *types = method_getTypeEncoding(method);
-    if (class_addMethod(cls, sel, (IMP)tpk_videoLayoutSubviews, types)) {
-        s_tpkOrigVideoLayout = current;
-    } else {
-        s_tpkOrigVideoLayout = method_setImplementation(method, (IMP)tpk_videoLayoutSubviews);
+    if (!class_addMethod(cls, sel, replacement, types)) {
+        method_setImplementation(method, replacement);
     }
+    [installed addObject:[NSValue valueWithPointer:(const void *)replacement]];
 }
 
 static void tpk_liftVideo(NSNotification *note, BOOL showing) {
