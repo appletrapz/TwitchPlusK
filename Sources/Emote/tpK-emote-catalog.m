@@ -812,6 +812,7 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
 @property (nonatomic, strong) NSDate *lastCacheMaintenance;
 @property (nonatomic, copy) NSString *activeChannelID;
 @property (nonatomic, copy) NSString *desiredChannelID;
+- (void)loadChannelProvidersLocked:(NSString *)twitchID;
 @property (nonatomic) BOOL providersNeeded;
 @property (atomic, strong, nullable) TPKEmoteCatalogView *cachedView;
 @property (nonatomic) NSUInteger epoch;
@@ -1142,8 +1143,11 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
         if (needed == self.providersNeeded) return;
         self.providersNeeded = needed;
         if (needed) {
-            [self loadGlobalProviders];
-            if (self.desiredChannelID.length) [self loadChannelProvidersForTwitchID:self.desiredChannelID];
+            // Stay on the state queue: enqueuing a captured old channel here can
+            // overwrite a newer channel-change event that is already queued.
+            for (NSNumber *provider in self.providerPriority)
+                [self beginProvider:(TPKEmoteProviderID)provider.integerValue global:YES channel:nil];
+            if (self.desiredChannelID.length) [self loadChannelProvidersLocked:self.desiredChannelID];
             return;
         }
         // Retain cached data, but stop all in-flight provider work.
@@ -1171,11 +1175,7 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
     });
 }
 
-- (void)loadChannelProvidersForTwitchID:(NSString *)twitchID {
-    if (!twitchID.length) return;
-    dispatch_async(self.stateQueue, ^{
-        self.desiredChannelID = twitchID;
-        if (![self providerFeaturesEnabled]) return;
+- (void)loadChannelProvidersLocked:(NSString *)twitchID {
         NSString *oldChannel = self.activeChannelID;
         BOOL changed = ![oldChannel isEqualToString:twitchID];
         if (changed) {
@@ -1192,6 +1192,13 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
         }
         for (NSNumber *provider in self.providerPriority)
             [self beginProvider:(TPKEmoteProviderID)provider.integerValue global:NO channel:twitchID];
+}
+
+- (void)loadChannelProvidersForTwitchID:(NSString *)twitchID {
+    if (!twitchID.length) return;
+    dispatch_async(self.stateQueue, ^{
+        self.desiredChannelID = twitchID;
+        if ([self providerFeaturesEnabled]) [self loadChannelProvidersLocked:twitchID];
     });
 }
 
