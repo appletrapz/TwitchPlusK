@@ -2225,9 +2225,24 @@ static TPKSettingsPage *TPKNewSettingsAdblock(void) {
     if (!url || !page) return;
     void (^consume)(TPKSettingsPage *, NSData *) = self.consume;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSData *data = [NSData dataWithContentsOfURL:url];
+        // Import files are small JSON/plist settings and favourites, not media.
+        // Read at most 8 MiB plus one byte to detect oversized files.
+        const NSUInteger limit = 8 * 1024 * 1024;
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        NSData *data = nil;
+        NSError *error = nil;
+        NSFileHandle *file = [NSFileHandle fileHandleForReadingFromURL:url error:&error];
+        if (file) {
+            @try {
+                data = [file readDataUpToLength:limit + 1 error:&error];
+                if (error || data.length > limit) data = nil;
+            } @finally {
+                [file closeAndReturnError:nil];
+            }
+        }
+        if (scoped) [url stopAccessingSecurityScopedResource];
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (data) consume(page, data);
+            if (data && consume) consume(page, data);
             else TPKSettingAlert(page, L(@"alert_error_title"), L(@"error_cant_read_file"));
         });
     });
