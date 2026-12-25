@@ -55,6 +55,19 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     [self URLSession:session didReceiveChallenge:challenge completionHandler:completion];
 }
 
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    id<NSURLSessionTaskDelegate> inner = (id<NSURLSessionTaskDelegate>)self.inner;
+    @try {
+        if ([inner respondsToSelector:_cmd]) [inner URLSession:session task:task didCompleteWithError:error];
+    } @finally {
+        // Only retire the dedicated session associated with this one-shot task.
+        if (objc_getAssociatedObject(task, &TPKAdblockProxySessionAssociationKey) == session) {
+            objc_setAssociatedObject(task, &TPKAdblockProxySessionAssociationKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [session finishTasksAndInvalidate];
+        }
+    }
+}
+
 - (BOOL)respondsToSelector:(SEL)selector {
     return [super respondsToSelector:selector] || [self.inner respondsToSelector:selector];
 }
@@ -416,6 +429,7 @@ NSURLSessionDataTask *TPKAdblockCreateConnectTaskIfNeeded(
             proxySession, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         os_log(OS_LOG_DEFAULT, "[TPK-Adblock] master playlist routed via HTTP CONNECT");
     }
+    if (!task) [proxySession invalidateAndCancel];
     return task;
 }
 
@@ -430,7 +444,10 @@ NSURLSessionDataTask *TPKAdblockCreateConnectTaskWithCompletionIfNeeded(
     // Empêcher VAFT de réintercepter la requête et de contourner le proxy.
     [tunneled setValue:@"1" forHTTPHeaderField:@"X-TAS-Internal"];
     NSURLSessionDataTask *task = [proxySession dataTaskWithRequest:tunneled
-                                                 completionHandler:completion];
+                                                 completionHandler:completion ? ^(NSData *data, NSURLResponse *response, NSError *error) {
+        @try { completion(data, response, error); }
+        @finally { [proxySession finishTasksAndInvalidate]; }
+    } : nil];
     [threadDictionary removeObjectForKey:TPKAdblockProxyDispatchGuard];
     if (task) {
         objc_setAssociatedObject(task, &TPKAdblockProxySessionAssociationKey,
@@ -438,5 +455,6 @@ NSURLSessionDataTask *TPKAdblockCreateConnectTaskWithCompletionIfNeeded(
         os_log(OS_LOG_DEFAULT,
             "[TPK-Adblock] master playlist routed via HTTP CONNECT (completion)");
     }
+    if (!task) [proxySession invalidateAndCancel];
     return task;
 }
