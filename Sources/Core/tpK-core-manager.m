@@ -235,6 +235,7 @@ static UIWindowScene *TPKCurrentWindowScene(void) {
 @property (nonatomic, strong) id menuDismissObserver;
 
 @property (nonatomic, strong) NSMutableArray<NSString *> *logBuffer;
+@property (nonatomic) NSUInteger logBufferHead;
 @property (nonatomic, strong) NSLock *logLock;
 @property (nonatomic, strong) NSDateFormatter *logFormatter;
 @property (nonatomic, assign) BOOL logNotificationScheduled;
@@ -614,10 +615,11 @@ static BOOL TPKCategoryForMessage(NSString *message, TPKLogCategory *category) {
     // this keeps timestamp formatting safe when logs arrive from many hooks.
     NSString *line = [NSString stringWithFormat:@"[%@] %@",
                       [self.logFormatter stringFromDate:NSDate.date], message];
-    [self.logBuffer addObject:line];
-    if (self.logBuffer.count > TPKLogBufferMax) {
-        NSUInteger excess = self.logBuffer.count - TPKLogBufferMax;
-        [self.logBuffer removeObjectsInRange:NSMakeRange(0, excess)];
+    if (self.logBuffer.count < TPKLogBufferMax) {
+        [self.logBuffer addObject:line];
+    } else {
+        self.logBuffer[self.logBufferHead] = line;
+        self.logBufferHead = (self.logBufferHead + 1) % TPKLogBufferMax;
     }
     BOOL shouldNotify = !self.logNotificationScheduled;
     self.logNotificationScheduled = YES;
@@ -638,7 +640,13 @@ static BOOL TPKCategoryForMessage(NSString *message, TPKLogCategory *category) {
 
 - (NSArray<NSString *> *)allLogs {
     [self.logLock lock];
-    NSArray *result = self.logBuffer.copy;
+    NSArray *result;
+    if (!self.logBufferHead) {
+        result = self.logBuffer.copy;
+    } else {
+        NSArray *tail = [self.logBuffer subarrayWithRange:NSMakeRange(self.logBufferHead, self.logBuffer.count - self.logBufferHead)];
+        result = [tail arrayByAddingObjectsFromArray:[self.logBuffer subarrayWithRange:NSMakeRange(0, self.logBufferHead)]];
+    }
     [self.logLock unlock];
     return result;
 }
@@ -646,6 +654,7 @@ static BOOL TPKCategoryForMessage(NSString *message, TPKLogCategory *category) {
 - (void)clearLogs {
     [self.logLock lock];
     [self.logBuffer removeAllObjects];
+    self.logBufferHead = 0;
     [self.logLock unlock];
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSNotificationCenter.defaultCenter
