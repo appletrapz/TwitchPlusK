@@ -84,6 +84,9 @@ FOUNDATION_EXPORT NSString *TPKEmoteFavoriteKey(TPKEmoteProviderID provider, NSS
 @property (nonatomic, copy, readonly) NSArray<NSNumber *> *providerPriority;
 @property (nonatomic, assign, readonly) NSUInteger catalogRevision;
 - (TPKEmoteCatalogView *)view;
+// Room-specific lookup; falls back to global emotes, never another channel.
+- (TPKEmoteCatalogView *)viewForChannelID:(nullable NSString *)channelID;
+- (void)prefetchChannelID:(NSString *)channelID;
 - (NSArray<TPKEmoteDescriptor *> *)allEmotesForProvider:(TPKEmoteProviderID)provider;
 - (nullable TPKEmoteDescriptor *)resolveEmoteNamed:(NSString *)name
                                           provider:(TPKEmoteProviderID)provider;
