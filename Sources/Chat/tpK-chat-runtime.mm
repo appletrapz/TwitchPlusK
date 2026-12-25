@@ -139,18 +139,19 @@ static void Start(id self, SEL selector) {
                 return settings;
             }));
         runtime.global().setProperty(runtime, "__TPKPickerCatalog", jsi::Function::createFromHostFunction(runtime,
-            jsi::PropNameID::forAscii(runtime, "__TPKPickerCatalog"), 3,
+            jsi::PropNameID::forAscii(runtime, "__TPKPickerCatalog"), 4,
             [](jsi::Runtime &js, const jsi::Value &, const jsi::Value *args, size_t count) -> jsi::Value {
-                if (count != 3 || !args[0].isObject() || !args[0].getObject(js).isArray(js) ||
-                    !args[1].isString() || !args[2].isString()) return jsi::Array(js, 0);
+                if ((count != 3 && count != 4) || !args[0].isObject() || !args[0].getObject(js).isArray(js) ||
+                    !args[1].isString() || !args[2].isString() || (count == 4 && !args[3].isString())) return jsi::Array(js, 0);
                 auto input = args[0].getObject(js).getArray(js);
                 NSMutableArray *ids = [NSMutableArray arrayWithCapacity:input.size(js)];
                 for (size_t i = 0; i < input.size(js); i++) {
                     auto idValue = input.getValueAtIndex(js, i);
                     if (idValue.isString()) [ids addObject:@(idValue.getString(js).utf8(js).c_str())];
                 }
-                NSArray *result = TPKNativePickerCatalogAction(ids, @(args[1].getString(js).utf8(js).c_str()),
-                    @(args[2].getString(js).utf8(js).c_str()));
+                NSString *channelID = count == 4 ? @(args[3].getString(js).utf8(js).c_str()) : nil;
+                NSArray *result = TPKNativePickerCatalogActionForChannel(ids, @(args[1].getString(js).utf8(js).c_str()),
+                    @(args[2].getString(js).utf8(js).c_str()), channelID);
                 jsi::Array output(js, result.count);
                 for (NSUInteger i = 0; i < result.count; i++)
                     output.setValueAtIndex(js, i, jsi::String::createFromUtf8(js, [result[i] UTF8String]));
