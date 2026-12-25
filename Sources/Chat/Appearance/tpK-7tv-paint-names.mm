@@ -439,11 +439,17 @@ static double TPKFrameDelay(CGImageSourceRef source, size_t index) {
 }
 
 static TPKPaintPicture *TPKDecodePicture(NSData *data) {
+    if (!data.length || data.length > 8 * 1024 * 1024) return nil;
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (!source) return nil;
     size_t count = CGImageSourceGetCount(source);
     if (count == 0 || count > 2000) { CFRelease(source); return nil; }
     size_t step = (count + 89) / 90;
+    const NSUInteger budget = 8 * 1024 * 1024;
+    size_t sampleCount = (count + step - 1) / step;
+    NSUInteger maxPixel = 320;
+    // Keep the full animation timeline, but reduce thumbnail size for long animations.
+    while (maxPixel > 32 && maxPixel * maxPixel * 4 * sampleCount > budget) maxPixel -= 16;
     NSMutableArray *frames = [NSMutableArray array];
     NSMutableArray<NSNumber *> *starts = [NSMutableArray array];
     double total = 0;
@@ -451,11 +457,17 @@ static TPKPaintPicture *TPKDecodePicture(NSData *data) {
     NSDictionary *options = @{(__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
                               (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
                               (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES,
-                              (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @320};
+                              (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(maxPixel)};
     for (size_t i = 0; i < count; i += step) {
         CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, i, (__bridge CFDictionaryRef)options);
         if (!image) continue;
-        bytes += CGImageGetBytesPerRow(image) * CGImageGetHeight(image);
+        NSUInteger frameBytes = CGImageGetBytesPerRow(image) * CGImageGetHeight(image);
+        if (frameBytes > budget - bytes) {
+            CGImageRelease(image);
+            CFRelease(source);
+            return nil;
+        }
+        bytes += frameBytes;
         [frames addObject:(__bridge_transfer id)image];
         [starts addObject:@(total)];
         if (count == 1) total += 1;
