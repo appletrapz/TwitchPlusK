@@ -58,11 +58,12 @@ static NSArray<NSString *> *PickerFavoriteIdentifiers(TPKEmoteCatalog *catalog, 
     static NSUInteger cachedRevision;
     static NSInteger cachedResolution;
     static NSArray<NSString *> *cachedKeys, *cachedIdentifiers;
+    static NSString *cachedChannelID;
     dispatch_once(&once, ^{ token = [NSObject new]; });
     if (!keys.count) return @[];
     @synchronized (token) {
         if (cachedKeys && cachedRevision == view.revision && cachedResolution == resolution &&
-            [cachedKeys isEqualToArray:keys])
+            [cachedChannelID isEqualToString:view.activeChannelID] && [cachedKeys isEqualToArray:keys])
             return cachedIdentifiers;
     }
 
@@ -89,20 +90,21 @@ static NSArray<NSString *> *PickerFavoriteIdentifiers(TPKEmoteCatalog *catalog, 
     @synchronized (token) {
         cachedRevision = view.revision;
         cachedResolution = resolution;
+        cachedChannelID = view.activeChannelID;
         cachedKeys = [keys copy];
         cachedIdentifiers = [identifiers copy];
         return cachedIdentifiers;
     }
 }
 
-NSArray<NSString *> *TPKNativePickerCatalogAction(NSArray<NSString *> *ids, NSString *action, NSString *value) {
+NSArray<NSString *> *TPKNativePickerCatalogActionForChannel(NSArray<NSString *> *ids, NSString *action, NSString *value, NSString *channelID) {
     TPKEmoteCatalog *catalog = TPKEmoteCatalog.sharedCatalog;
     NSSet *allowed = [NSSet setWithArray:ids];
     BOOL search = [action isEqualToString:@"search"], toggle = [action isEqualToString:@"toggle"];
     NSString *query = value.lowercaseString;
     if (!allowed.count || (search && !query.length)) return @[];
     NSInteger resolution = TPKChatAppearanceConfig.sharedConfig.emoteImageResolution;
-    TPKEmoteCatalogView *view = catalog.view;
+    TPKEmoteCatalogView *view = channelID.length ? [catalog viewForChannelID:channelID] : catalog.view;
     if (!search && !toggle) {
         NSMutableArray<NSString *> *result = [NSMutableArray array];
         for (NSString *identifier in PickerFavoriteIdentifiers(catalog, view, catalog.favoriteKeysSnapshot, resolution))
@@ -140,6 +142,10 @@ NSArray<NSString *> *TPKNativePickerCatalogAction(NSArray<NSString *> *ids, NSSt
         NSComparisonResult rank = [matches[a][0] compare:matches[b][0]];
         return rank != NSOrderedSame ? rank : [matches[a][1] localizedCaseInsensitiveCompare:matches[b][1]];
     }];
+}
+
+NSArray<NSString *> *TPKNativePickerCatalogAction(NSArray<NSString *> *ids, NSString *action, NSString *value) {
+    return TPKNativePickerCatalogActionForChannel(ids, action, value, nil);
 }
 
 void TPKNativePickerPrompt(NSString *query, void (^reply)(NSString *)) {
@@ -314,7 +320,10 @@ BOOL TPKNativePickerWaitsForCatalog(NSArray *operations, TPKChannelContext *cont
                     if (emote.scope == TPKEmoteScopeChannel) { hasChannel = YES; break; }
                 }
             }
-            if (!hasChannel) return YES;
+            if (!hasChannel) {
+                if (state == TPKEmoteProviderStateIdle) [catalog prefetchChannelID:channelID];
+                return YES;
+            }
         }
     }
     return NO;
