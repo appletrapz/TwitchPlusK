@@ -299,14 +299,7 @@ static NSURL *TPKAdblockRewriteURLThroughPrefixProxy(NSURL *URL, NSURL *proxyURL
 
     if ([original hasPrefix:base]) return URL;
     NSString *result = [base stringByAppendingString:original];
-    NSString *rawAuth = TPKAdblockCachedTwitchAuthToken();
-    if (rawAuth.length) {
-        NSString *separator = ([original rangeOfString:@"?"].location != NSNotFound) ? @"&" : @"?";
-        NSMutableCharacterSet *allowed = NSCharacterSet.alphanumericCharacterSet.mutableCopy;
-        [allowed addCharactersInString:@"-_.~"];
-        NSString *encoded = [rawAuth stringByAddingPercentEncodingWithAllowedCharacters:allowed];
-        result = [NSString stringWithFormat:@"%@%@auth=%@", result, separator, encoded ?: rawAuth];
-    }
+    // Never forward a reusable Twitch account credential to an external proxy.
     return [NSURL URLWithString:result] ?: URL;
 }
 
