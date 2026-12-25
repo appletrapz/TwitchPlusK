@@ -546,12 +546,24 @@ static void TPKAttachPicture(UIView *view, NSString *url, CGRect box) {
     [waiting addObject:view];
     if (loading) return;
     NSURL *address = [NSURL URLWithString:url];
-    if (!address) return;
+    if (!address || !address.host.length) {
+        [tpkPictureWaiting removeObjectForKey:url];
+        return;
+    }
     __block NSURLSessionDataTask *task;
     task = [TPKPaintPictureSession() dataTaskWithURL:address completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        TPKPaintPicture *decoded = data.length ? TPKDecodePicture(data) : nil;
+        NSURLSessionDataTask *finishedTask = task;
+        task = nil;
+        @synchronized (TPKPaintPictureLock()) {
+            if (!finishedTask || ![tpkPictureTasks containsObject:finishedTask]) return;
+        }
+        NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        TPKPaintPicture *decoded = !error && status >= 200 && status < 300 && data.length ? TPKDecodePicture(data) : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
-            @synchronized (TPKPaintPictureLock()) { [tpkPictureTasks removeObject:task]; }
+            @synchronized (TPKPaintPictureLock()) {
+                if (![tpkPictureTasks containsObject:finishedTask]) return;
+                [tpkPictureTasks removeObject:finishedTask];
+            }
             NSHashTable<UIView *> *views = tpkPictureWaiting[url];
             [tpkPictureWaiting removeObjectForKey:url];
             TPKManager *manager = TPKManager.sharedManager;
@@ -566,7 +578,9 @@ static void TPKAttachPicture(UIView *view, NSString *url, CGRect box) {
             for (UIView *waitingView in views) {
                 NSString *identifier = waitingView.accessibilityIdentifier;
                 NSArray<NSString *> *parts = [identifier componentsSeparatedByString:@"|"];
-                if (parts.count < 9 || ![parts[7] isEqualToString:url]) continue;
+                if (!waitingView.window || TPKSevenTVCosmeticsPaintStyle() == TPKSevenTVPaintStyleOff ||
+                    parts.count < 9 || ![identifier hasPrefix:@"tpkpaint|"] ||
+                    ![[parts[7] stringByReplacingOccurrencesOfString:@"%7C" withString:@"|"] isEqualToString:url]) continue;
                 NSValue *savedBox = objc_getAssociatedObject(waitingView, &tpkBoxKey);
                 if (savedBox) TPKShowPicture(waitingView, decoded, savedBox.CGRectValue);
             }
