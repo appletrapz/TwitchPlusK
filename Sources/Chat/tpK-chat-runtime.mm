@@ -34,7 +34,7 @@ void TPKNativeSetEmoteHeight(CGFloat height) {
     [NSNotificationCenter.defaultCenter postNotificationName:TPKChatAppearanceConfigDidChangeNotification object:nil];
 }
 
-static char approvedKey, invalidKey;
+static char approvedKey, adaptiveKey, invalidKey;
 static NSHashTable *runtimes;
 static BOOL refreshPending;
 static NSUInteger pendingRefreshMask;
@@ -90,11 +90,15 @@ static void Enqueue(id object, std::function<void(jsi::Runtime &)> &&work) {
     }
 }
 
-static BOOL Approved(id source) {
+static BOOL ReactABICompatible(void) {
     auto versionFunction = (NSDictionary *(*)(void))dlsym(RTLD_DEFAULT, "RCTGetReactNativeVersion");
     NSDictionary *version = versionFunction ? versionFunction() : nil;
-    if ([version[@"major"] integerValue] != 0 || [version[@"minor"] integerValue] != 88 ||
-        [version[@"patch"] integerValue] != 1) return NO;
+    return [version isKindOfClass:NSDictionary.class] &&
+        [version[@"major"] integerValue] == 0 && [version[@"minor"] integerValue] == 88 &&
+        [version[@"patch"] integerValue] == 1;
+}
+
+static BOOL Approved(id source) {
     if (![source respondsToSelector:@selector(data)]) return NO;
     NSData *data = [source valueForKey:@"data"];
     if (![data isKindOfClass:NSData.class] || data.length != 34649932) return NO;
@@ -111,7 +115,8 @@ static const char *moduleDiscovery = R"TPKDISCOVERY(
 (function () {
   if (typeof globalThis.__TPKFindModule === 'function') return true;
   const metro = globalThis.__r;
-  if (typeof metro !== 'function') return false;
+  if (typeof metro !== 'function' ||
+      (globalThis.__TPKKnownBundle !== true && typeof metro.getModules !== 'function')) return false;
   const cache = new Map();
   function find(key, knownId, match) {
     if (cache.has(key)) {
@@ -155,10 +160,19 @@ static void Start(id self, SEL selector) {
     __weak id weakObject = self;
     Enqueue(self, [weakObject](jsi::Runtime &runtime) {
         id object = weakObject;
-        if (!object || ![objc_getAssociatedObject(object, &approvedKey) boolValue]) return;
-        runtime.global().setProperty(runtime, "__TPKKnownBundle", jsi::Value(true));
+        if (!object) return;
+        BOOL known = [objc_getAssociatedObject(object, &approvedKey) boolValue];
+        BOOL adaptive = [objc_getAssociatedObject(object, &adaptiveKey) boolValue];
+        if (!known && !adaptive) return;
+        runtime.global().setProperty(runtime, "__TPKKnownBundle", jsi::Value(known == YES));
         if (!Evaluate(runtime, moduleDiscovery)) {
             NativeWarning(@"Metro module resolver unavailable");
+            return;
+        }
+        if (!known) {
+            // Only the migrated, narrowly guarded adapters run on an unknown bundle.
+            NativeInstallLog(TPKChatEmoteSizeInstall(runtime), @"adaptive emote-size adapter ready", @"adaptive emote-size export unavailable");
+            NativeInstallLog(TPKChatLocalEmotesInstall(runtime), @"adaptive local emotes adapter ready", @"adaptive local emotes export unavailable");
             return;
         }
         runtime.global().setProperty(runtime, "__TPKReadPickerSettings", jsi::Function::createFromHostFunction(runtime,
@@ -235,7 +249,8 @@ static void Start(id self, SEL selector) {
 static void Load(id self, SEL selector, id source) {
     BOOL approved = Approved(source);
     objc_setAssociatedObject(self, &approvedKey, @(approved), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (!approved) NativeWarning(@"unsupported bundle or React ABI");
+    objc_setAssociatedObject(self, &adaptiveKey, @(!approved), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!approved) NativeLog(@"unrecognized bundle; trying guarded adaptive emote adapters");
     originalLoad(self, selector, source);
 }
 
@@ -264,6 +279,10 @@ void TPKChatRuntimeSetup(void) {
     TPKChatUIKitEmoteSizeSetup();
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        if (!ReactABICompatible()) {
+            NativeWarning(@"React native ABI is not verified; leaving JSI hooks inactive");
+            return;
+        }
         Class cls = NSClassFromString(@"RCTInstance");
         Method start = class_getInstanceMethod(cls, NSSelectorFromString(@"_start"));
         Method load = class_getInstanceMethod(cls, NSSelectorFromString(@"_loadScriptFromSource:"));
@@ -297,7 +316,12 @@ void TPKChatRuntimeSetup(void) {
                         NSArray *objects;
                         @synchronized(runtimes) { objects = runtimes.allObjects; }
                         for (id object in objects) Enqueue(object, [object, mask](jsi::Runtime &runtime) {
-                            if (![objc_getAssociatedObject(object, &approvedKey) boolValue]) return;
+                            BOOL known = [objc_getAssociatedObject(object, &approvedKey) boolValue];
+                            if (!known) {
+                                if ([objc_getAssociatedObject(object, &adaptiveKey) boolValue] && (mask & TPKRefreshAppearance))
+                                    Evaluate(runtime, "!!(globalThis.__TPKEmoteSize && __TPKEmoteSize.refresh())");
+                                return;
+                            }
                             if (mask & TPKRefreshAppearance) {
                                 Evaluate(runtime, "!!(globalThis.__TPKEmoteSize && __TPKEmoteSize.refresh())");
                                 Evaluate(runtime, "!!(globalThis.__TPKNativeFirstChatter && __TPKNativeFirstChatter.refresh())");
