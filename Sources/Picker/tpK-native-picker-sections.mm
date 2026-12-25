@@ -309,7 +309,7 @@ const char *TPKNativePickerSectionsScript(void) {
     }, [sectionsToken, channelID, settingsToken, hasSets, prefix]);
 
     const favoriteIds = settings && base
-      ? (__TPKPickerCatalog(base.ids, 'favorites', '') ?? EMPTY_ARRAY) : EMPTY_ARRAY;
+      ? (__TPKPickerCatalog(base.ids, 'favorites', '', String(channelID ?? '')) ?? EMPTY_ARRAY) : EMPTY_ARRAY;
     const favoritesToken = favoritesSignature(favoriteIds);
     const favorites = React.useMemo(
       () => favoritesToken ? new Set(favoriteIds) : EMPTY_SET,
@@ -336,7 +336,7 @@ const char *TPKNativePickerSectionsScript(void) {
 
     const results = React.useMemo(() => {
       if (!query || !settings || !base) return null;
-      return __TPKPickerCatalog(base.ids, 'search', query)
+      return __TPKPickerCatalog(base.ids, 'search', query, String(channelID ?? ''))
         .map(id => base.tiles.get(id)).filter(emote => emote);
     }, [query, base, settingsToken]);
 
@@ -349,7 +349,7 @@ const char *TPKNativePickerSectionsScript(void) {
 
     const value = React.useMemo(() => ({
       settings, tiles: base?.tiles ?? EMPTY_MAP, favorites, preview,
-      toggle(id) { __TPKPickerCatalog([id], 'toggle', ''); refresh(); },
+      toggle(id) { __TPKPickerCatalog([id], 'toggle', '', String(channelID ?? '')); refresh(); },
       search() {
         pending.delete(request.current);
         request.current = ++ticket;
