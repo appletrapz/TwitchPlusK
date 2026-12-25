@@ -27,5 +27,6 @@ BOOL TPKNativePickerDeferCatalogWait(NSArray *operations, TPKChannelContext *con
 NSData *TPKNativePickerTransform(NSData *data, NSURLRequest *request, TPKChannelContext *context);
 FOUNDATION_EXPORT const char *TPKNativePickerSectionsScript(void);
 FOUNDATION_EXPORT NSArray<NSString *> *TPKNativePickerCatalogAction(NSArray<NSString *> *ids, NSString *action, NSString *value);
+FOUNDATION_EXPORT NSArray<NSString *> *TPKNativePickerCatalogActionForChannel(NSArray<NSString *> *ids, NSString *action, NSString *value, NSString * _Nullable channelID);
 FOUNDATION_EXPORT void TPKNativePickerPrompt(NSString *query, void (^reply)(NSString *));
 #pragma clang diagnostic pop
