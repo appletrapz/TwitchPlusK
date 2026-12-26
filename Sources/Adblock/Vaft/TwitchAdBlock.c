@@ -1801,6 +1801,55 @@ static double continuity_date(const char *value) {
     return (double)timegm(&date) + fraction - zone;
 }
 
+// Port the upstream live-source marker gate, not its browser reload logic.
+// The dated source transition must follow every declared stitched ad, and
+// the tail must contain at least two complete live segments. Keep the HLS
+// window and its counters intact: older ad segments still use the existing
+// suppression path until they age out.
+static bool live_marker_ad_over(const char *playlist) {
+    if (!playlist || strlen(playlist) >= TAS_MANIFEST_CAPACITY) return false;
+    char *copy = strdup(playlist);
+    if (!copy) return false;
+    double latest_ad = -INFINITY, latest_live = -INFINITY;
+    bool invalid = false, cue_out = false, pending = false, pending_live = false;
+    size_t trailing_live = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        trim_manifest_line(line);
+        if (starts_with(line, "#EXT-X-DATERANGE:")) {
+            char cls[128], start[128], source[128];
+            parse_attribute(line, "CLASS=", cls, sizeof(cls));
+            bool ad = starts_with(cls, "twitch-stitched") || !strcmp(cls, "stitched-ad");
+            bool live = !strcmp(cls, "twitch-stream-source");
+            if (live) {
+                parse_attribute(line, "STREAM-SOURCE=", source, sizeof(source));
+                live = !strcmp(source, "live");
+            }
+            if (ad || live) {
+                parse_attribute(line, "START-DATE=", start, sizeof(start));
+                double date = continuity_date(start);
+                if (!isfinite(date)) { invalid = true; break; }
+                if (ad && date > latest_ad) latest_ad = date;
+                if (live && date > latest_live) latest_live = date;
+            }
+        } else if (starts_with(line, "#EXT-X-CUE-OUT")) {
+            cue_out = true;
+        } else if (starts_with(line, "#EXT-X-CUE-IN")) {
+            cue_out = false;
+        } else if (starts_with(line, "#EXTINF:")) {
+            const char *title = strchr(line, ',');
+            pending = true;
+            pending_live = title && !strcmp(title + 1, "live");
+        } else if (line[0] && line[0] != '#' && pending) {
+            trailing_live = pending_live ? trailing_live + 1 : 0;
+            pending = false;
+        }
+    }
+    free(copy);
+    return !invalid && !cue_out && isfinite(latest_ad) &&
+           isfinite(latest_live) && latest_live > latest_ad && trailing_live >= 2;
+}
+
 static bool continuity_parse(const char *text, TASContinuityPlaylist *result) {
     memset(result, 0, sizeof(*result));
     if (!text || strlen(text) >= TAS_MANIFEST_CAPACITY) return false;
@@ -2063,6 +2112,7 @@ static char *process_manifest_impl(const char *url, const char *playlist, bool c
         return custom_scheme ? rewrite_manifest_urls(playlist, url, false) : strdup(playlist);
     }
     bool has_ads = has_ad_markers(playlist);
+    bool live_resumed = has_ads && live_marker_ad_over(playlist);
     tas_diag_metric(TAS_DIAG_VARIANT_MANIFEST, 1);
     if (has_ads) tas_diag_metric(TAS_DIAG_AD_MANIFEST, 1);
     if (tas_diagnostics_logging_enabled()) {
@@ -2082,7 +2132,13 @@ static char *process_manifest_impl(const char *url, const char *playlist, bool c
     char *selected = NULL;
     char *selected_base = NULL;
     bool filtered = false;
-    if (has_ads) {
+    if (live_resumed) {
+        clear_active_backup(stream.ref, url);
+        selected = strip_ad_segments(playlist, url, stream.ref);
+        selected_base = strdup(url);
+        filtered = true;
+        tas_diag_log_url("VAFT_LIVE_RESUMED", url, "source_marker=confirmed action=return_to_main");
+    } else if (has_ads) {
         if (stream.backup_variant_url[0] && time(NULL) - stream.backup_created < 600) {
             id backup_data = nil;
             id backup_response = nil;
@@ -2105,7 +2161,7 @@ static char *process_manifest_impl(const char *url, const char *playlist, bool c
             free(selected);
             free(selected_base);
             free(stream.master_manifest);
-            return strdup(playlist);
+            return custom_scheme ? rewrite_manifest_urls(playlist, url, false) : strdup(playlist);
         }
         if (!selected) {
             selected = strdup(playlist);
