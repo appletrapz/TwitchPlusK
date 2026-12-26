@@ -17,6 +17,7 @@
 #include "TASDiagnostics.h"
 
 extern BOOL TPKAdblockEnabledFast(void);
+extern BOOL TPKAdblockUserIsAdExempt(id queryString);
 
 typedef unsigned long NSUInteger;
 typedef long NSInteger;
@@ -110,6 +111,7 @@ static const char *g_player_types[TAS_PLAYER_TYPE_COUNT] = {"embed", "popout", "
 
 typedef struct {
     bool active;
+    bool ad_exempt;
     uint64_t generation;
     time_t last_seen;
     char channel[512];
@@ -141,6 +143,7 @@ typedef struct {
 
 typedef struct {
     TASStreamRef ref;
+    bool ad_exempt;
     char channel[512];
     char master_url[TAS_URL_CAPACITY];
     char backup_variant_url[TAS_URL_CAPACITY];
@@ -177,6 +180,8 @@ static Class g_protocol_class;
 static Class g_loader_class;
 
 static char *absolute_url(const char *base, const char *relative);
+static void channel_from_master_url(const char *url, char *output, size_t capacity);
+static TASStreamRef stream_for_variant_locked(const char *url);
 static char *process_manifest(const char *url, const char *playlist, bool custom_scheme, id owner, const void *cancel_key);
 static id protocol_session(void);
 static id manifest_worker_queue(void);
@@ -247,7 +252,7 @@ static void prune_streams_locked(time_t now) {
 }
 
 static TASStreamRef update_stream_master_locked(const char *channel, const char *url,
-                                                const char *playlist) {
+                                                const char *playlist, bool ad_exempt) {
     time_t now = time(NULL);
     prune_streams_locked(now);
 
@@ -275,8 +280,12 @@ static TASStreamRef update_stream_master_locked(const char *channel, const char 
     }
 
     TASStreamContext *stream = &g_streams[stream_index];
+    // Entitlement changed: discard previous routes, backups and continuity.
+    if (stream->active && stream->ad_exempt != ad_exempt)
+        clear_stream_context_locked(stream_index);
     if (!stream->active) {
         stream->active = true;
+        stream->ad_exempt = ad_exempt;
         stream->generation = g_next_stream_generation++;
         if (!g_next_stream_generation) g_next_stream_generation = 1;
         copy_string(stream->channel, sizeof(stream->channel), channel);
@@ -299,6 +308,35 @@ static void clear_active_backup(TASStreamRef ref) {
 static bool is_twitch_hls_url(const char *url) {
     return url && contains(url, ".m3u8") &&
            (contains(url, "ttvnw.net") || contains(url, "twitch.tv"));
+}
+
+// The same token predicate is used by Proxy, Proxy + Local and Local VAFT.
+static bool master_ad_exempt(const char *url) {
+    if (!is_twitch_hls_url(url) || !contains(url, "/channel/hls/")) return false;
+    return TPKAdblockUserIsAdExempt(msg0(nsurl(url), "query")) != NO;
+}
+
+// A native AVAsset can bypass interception entirely. Invalidate any older
+// non-exempt VAFT state for that channel before handing the URL to the player.
+static void forget_channel_for_exempt_master(const char *url) {
+    char channel[512];
+    channel_from_master_url(url, channel, sizeof(channel));
+    if (!channel[0]) return;
+    pthread_mutex_lock(&g_lock);
+    for (size_t i = 0; i < TAS_MAX_STREAMS; i++) {
+        if (g_streams[i].active && !g_streams[i].ad_exempt &&
+            strcmp(g_streams[i].channel, channel) == 0)
+            clear_stream_context_locked(i);
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+static bool variant_needs_vaft(const char *url) {
+    pthread_mutex_lock(&g_lock);
+    TASStreamRef ref = stream_for_variant_locked(url);
+    bool needed = stream_ref_matches_locked(ref) && !g_streams[ref.index].ad_exempt;
+    pthread_mutex_unlock(&g_lock);
+    return needed;
 }
 
 static bool is_cached_ad_segment(const char *url) {
@@ -690,11 +728,13 @@ static void protocol_complete(id self, id data, id response, id error) {
         char *text = copy_data_text(data);
         if (text && starts_with(text, "#EXTM3U")) {
             char *processed = process_manifest(original_url, text, false, self, &g_protocol_stopped_key);
-            output_data = data_from_bytes(processed, strlen(processed));
-            rewritten_response = http_response(original_url, imsg0(response, "statusCode"),
-                                               "application/vnd.apple.mpegurl",
-                                               data_length(output_data), response);
-            output_response = rewritten_response;
+            if (processed && strcmp(processed, text) != 0) {
+                output_data = data_from_bytes(processed, strlen(processed));
+                rewritten_response = http_response(original_url, imsg0(response, "statusCode"),
+                                                   "application/vnd.apple.mpegurl",
+                                                   data_length(output_data), response);
+                output_response = rewritten_response;
+            }
             free(processed);
         }
         free(text);
@@ -733,7 +773,7 @@ static void protocol_start_loading(id self, SEL command) {
 
     id request = msg0(original, "mutableCopy");
     vmsg2(request, "setValue:forHTTPHeaderField:", nsstr("1"), nsstr(TAS_INTERNAL_HEADER));
-    if (original_url && contains(original_url, "/channel/hls/")) {
+    if (original_url && contains(original_url, "/channel/hls/") && !master_ad_exempt(original_url)) {
         char *network_url = remove_query_parameter(original_url, "parent_domains");
         vmsg1(request, "setURL:", nsurl(network_url));
         free(network_url);
@@ -801,7 +841,12 @@ static BOOL protocol_can_init(id self, SEL command, id request) {
     if (msg1(request, "valueForHTTPHeaderField:", nsstr(TAS_INTERNAL_HEADER))) return NO;
     id url = msg0(request, "URL");
     const char *absolute = utf8(msg0(url, "absoluteString"));
-    return is_twitch_hls_url(absolute) || is_cached_ad_segment(absolute);
+    if (is_twitch_hls_url(absolute)) {
+        // Observe master responses to associate variant URLs with their token;
+        // never intercept an exempt or unmapped variant just to rewrite it.
+        return contains(absolute, "/channel/hls/") || variant_needs_vaft(absolute);
+    }
+    return is_cached_ad_segment(absolute);
 }
 
 static id protocol_canonical_request(id self, SEL command, id request) {
@@ -966,6 +1011,7 @@ static bool snapshot_stream_for_variant(const char *url, TASStreamSnapshot *snap
     }
     TASStreamContext *stream = &g_streams[ref.index];
     snapshot->ref = ref;
+    snapshot->ad_exempt = stream->ad_exempt;
     copy_string(snapshot->channel, sizeof(snapshot->channel), stream->channel);
     copy_string(snapshot->master_url, sizeof(snapshot->master_url), stream->master_url);
     copy_string(snapshot->backup_variant_url, sizeof(snapshot->backup_variant_url),
@@ -1907,6 +1953,7 @@ static char *process_manifest_impl(const char *url, const char *playlist, bool c
     char channel[512];
     channel_from_master_url(url, channel, sizeof(channel));
     if (channel[0]) {
+        bool exempt = master_ad_exempt(url);
         tas_diag_metric(TAS_DIAG_MASTER_MANIFEST, 1);
         if (tas_diagnostics_logging_enabled()) {
             TASManifestStats stats = manifest_stats(playlist);
@@ -1915,9 +1962,13 @@ static char *process_manifest_impl(const char *url, const char *playlist, bool c
             tas_diag_log_url("MASTER_MANIFEST", url, detail);
         }
         pthread_mutex_lock(&g_lock);
-        TASStreamRef stream_ref = update_stream_master_locked(channel, url, playlist);
+        TASStreamRef stream_ref = update_stream_master_locked(channel, url, playlist, exempt);
         register_variant_routes_locked(stream_ref, url, playlist);
         pthread_mutex_unlock(&g_lock);
+        if (exempt) {
+            tas_diag_log_url("AD_EXEMPT_BYPASS", url, "subscriber_or_turbo");
+            return custom_scheme ? rewrite_manifest_urls(playlist, url, false) : strdup(playlist);
+        }
         return rewrite_manifest_urls(playlist, url, custom_scheme);
     }
 
@@ -1935,6 +1986,10 @@ static char *process_manifest_impl(const char *url, const char *playlist, bool c
             tas_diag_log_url("VARIANT_UNMAPPED", url, detail);
         }
         return rewrite_manifest_urls(playlist, url, custom_scheme);
+    }
+    if (stream.ad_exempt) {
+        free(stream.master_manifest);
+        return custom_scheme ? rewrite_manifest_urls(playlist, url, false) : strdup(playlist);
     }
     bool has_ads = has_ad_markers(playlist);
     tas_diag_metric(TAS_DIAG_VARIANT_MANIFEST, 1);
@@ -2237,6 +2292,13 @@ static id asset_init(id self, SEL command, id url, id options) {
     if (!TPKAdblockEnabledFast()) {
         return ((id (*)(id, SEL, id, id))g_original_asset_init)(self, command, url, options);
     }
+    if (master_ad_exempt(absolute)) {
+        forget_channel_for_exempt_master(absolute);
+        tas_diag_log_url("AD_EXEMPT_BYPASS", absolute, "subscriber_or_turbo native_asset");
+        return ((id (*)(id, SEL, id, id))g_original_asset_init)(self, command, url, options);
+    }
+    if (!contains(absolute, "/channel/hls/") && !variant_needs_vaft(absolute))
+        return ((id (*)(id, SEL, id, id))g_original_asset_init)(self, command, url, options);
     tas_diag_log_url("ASSET_INTERCEPT", absolute, "transport=AVURLAsset");
     char *custom = custom_scheme_url(absolute);
     id asset = ((id (*)(id, SEL, id, id))g_original_asset_init)(self, command, nsurl(custom), options);
