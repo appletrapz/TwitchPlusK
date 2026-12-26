@@ -309,5 +309,9 @@ BOOL TPKAdblockUserIsAdExempt(NSString *queryString) {
         ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil]
         : nil;
     if (![payload isKindOfClass:NSDictionary.class]) return NO;
-    return [payload[@"subscriber"] boolValue] || [payload[@"turbo"] boolValue];
+    // JSON null, arrays and dictionaries must not be sent boolValue.
+    // Only explicit boolean/number flags in the original playback token qualify.
+    id subscriber = payload[@"subscriber"], turbo = payload[@"turbo"];
+    return ([subscriber isKindOfClass:NSNumber.class] && [subscriber boolValue]) ||
+           ([turbo isKindOfClass:NSNumber.class] && [turbo boolValue]);
 }
