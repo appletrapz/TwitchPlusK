@@ -186,15 +186,18 @@ static void TPKNeutralizeLiveFeedWatchLimits(id obj, BOOL *dirty) {
 static void TPKAdblockSpoofPlaybackPlatform(NSMutableDictionary *operation) {
     NSString *operationName = operation[@"operationName"];
     NSString *query = operation[@"query"];
+    // Preserve the original live playback token in every mode so its
+    // subscriber/Turbo entitlement is determined by Twitch before routing.
     BOOL stream = [operationName isEqualToString:@"PlaybackAccessToken"] ||
                   [operationName isEqualToString:@"PlaybackAccessToken_Template"] ||
                   [operationName isEqualToString:@"StreamAccessToken"] ||
                   [query containsString:@"PlaybackAccessToken"] ||
                   [query containsString:@"StreamAccessToken"];
+    if (stream) return;
     BOOL vod = [operationName isEqualToString:@"VodAccessToken"];
     BOOL clip = [operationName isEqualToString:@"ClipAccessToken"];
     NSString *spoof = NSUUID.UUID.UUIDString;
-    if (stream || vod) {
+    if (vod) {
         NSMutableDictionary *variables = operation[@"variables"];
         if (![variables isKindOfClass:NSMutableDictionary.class]) return;
         if (variables[@"playerType"]) variables[@"playerType"] = spoof;
@@ -215,7 +218,7 @@ static BOOL TPKAdblockIsGQLRequest(NSURLRequest *request) {
            [request.URL.path isEqualToString:@"/gql"];
 }
 
-// VAFT normalise ses propres jetons ; ce traitement reste réservé au Proxy.
+// Only VOD/clip platform transformations remain in Proxy mode.
 NSData *TPKAdblockTransformRequestData(NSData *data, NSURLRequest *request) {
 
     if (!data.length || !TPKAdblockIsEnabled() ||
@@ -225,13 +228,18 @@ NSData *TPKAdblockTransformRequestData(NSData *data, NSURLRequest *request) {
     id json = [NSJSONSerialization JSONObjectWithData:data
         options:NSJSONReadingMutableContainers error:&error];
     if (!json || error) return data;
-    if ([json isKindOfClass:NSMutableDictionary.class]) {
-        TPKAdblockSpoofPlaybackPlatform(json);
-    } else if ([json isKindOfClass:NSMutableArray.class]) {
-        for (id operation in json)
-            if ([operation isKindOfClass:NSMutableDictionary.class])
-                TPKAdblockSpoofPlaybackPlatform(operation);
-    } else return data;
+    BOOL dirty = NO;
+    NSArray *operations = [json isKindOfClass:NSMutableDictionary.class] ? @[json] :
+                          [json isKindOfClass:NSMutableArray.class] ? json : nil;
+    if (!operations) return data;
+    for (id operation in operations) {
+        if (![operation isKindOfClass:NSMutableDictionary.class]) continue;
+        NSString *name = operation[@"operationName"];
+        if (![name isEqualToString:@"VodAccessToken"] && ![name isEqualToString:@"ClipAccessToken"]) continue;
+        TPKAdblockSpoofPlaybackPlatform(operation);
+        dirty = YES;
+    }
+    if (!dirty) return data;
     NSData *result = [NSJSONSerialization dataWithJSONObject:json options:0 error:&error];
     return result && !error ? result : data;
 }
