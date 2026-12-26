@@ -4,7 +4,7 @@ on:
   workflow_dispatch: {}
   push:
     branches: [ main, fix/performance-stability ]
-    paths: ['**.m', '**.mm', '**.h', '**.c', 'Makefile', '.github/workflows/build-dylib.yml']
+    paths: ['**.m', '**.mm', '**.h', '**.c', 'Tests/**', 'Makefile', '.github/workflows/build-dylib.yml']
 
 env:
   THEOS: ${{ github.workspace }}/theos
@@ -20,6 +20,12 @@ jobs:
 
       - name: 📥 Checkout tweak code
         uses: actions/checkout@v5
+
+      - name: Validate native VAFT parser and continuity
+        if: github.ref == 'refs/heads/fix/performance-stability'
+        run: |
+          python3 Tests/test_vaft_selection.py
+          python3 Tests/test_vaft_continuity.py
 
       - name: 💾 Cache Theos
         id: cache-theos
