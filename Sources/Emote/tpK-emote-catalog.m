@@ -901,6 +901,13 @@ static void TPKRegisterEmotesInIndex(NSArray<TPKEmoteDescriptor *> *emotes,
     return views[channelID ?: @""] ?: views[@""];
 }
 
+// Card lookups are keyed by the full encoded image identity, not an emote name.
+// Capture the bounded immutable room map once; do not synchronize onto stateQueue.
+- (NSArray<TPKEmoteCatalogView *> *)residentRoomViews {
+    NSDictionary<NSString *, TPKEmoteCatalogView *> *views = self.roomViews;
+    return views.allValues ?: @[];
+}
+
 - (void)prefetchChannelID:(NSString *)channelID {
     if (!channelID.length || channelID.length > 10 ||
         [channelID rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location != NSNotFound) return;
