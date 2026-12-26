@@ -6,6 +6,7 @@
 #import "Adblock/Emote/tpK-adblock-emote-proxy.h"
 #import "Core/tpK-core-manager.h"
 #include <math.h>
+#include <stdint.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 
@@ -97,14 +98,25 @@ static BOOL TPKImageDataWithinBounds(NSData *data) {
     if (!data.length || data.length > TPKImageMaximumBytes) return NO;
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (!source) return NO;
-    BOOL valid = CGImageSourceGetCount(source) > 0;
-    if (valid) {
-        NSDictionary *properties = (__bridge_transfer NSDictionary *)CGImageSourceCopyPropertiesAtIndex(source, 0, NULL);
-        NSNumber *width = properties[(id)kCGImagePropertyPixelWidth];
-        NSNumber *height = properties[(id)kCGImagePropertyPixelHeight];
-        valid = width.unsignedIntegerValue > 0 && height.unsignedIntegerValue > 0 &&
-            width.unsignedIntegerValue <= TPKImageMaximumDimension &&
-            height.unsignedIntegerValue <= TPKImageMaximumDimension;
+    // Validate dimensions across the animation, not just its first frame.
+    // ImageIO metadata inspection does not decode the frame pixels.
+    const size_t count = CGImageSourceGetCount(source);
+    const uint64_t decodedBudget = 64ULL * 1024 * 1024;
+    BOOL valid = count > 0 && count <= 512;
+    uint64_t maxWidth = 0, maxHeight = 0;
+    for (size_t index = 0; valid && index < count; index++) {
+        @autoreleasepool {
+            NSDictionary *properties = (__bridge_transfer NSDictionary *)CGImageSourceCopyPropertiesAtIndex(source, index, NULL);
+            uint64_t width = [properties[(id)kCGImagePropertyPixelWidth] unsignedLongLongValue];
+            uint64_t height = [properties[(id)kCGImagePropertyPixelHeight] unsignedLongLongValue];
+            valid = width > 0 && height > 0 && width <= TPKImageMaximumDimension && height <= TPKImageMaximumDimension;
+            if (valid) {
+                maxWidth = MAX(maxWidth, width);
+                maxHeight = MAX(maxHeight, height);
+                // Conservative estimate if each frame expands to the largest canvas.
+                valid = maxWidth * maxHeight * 4ULL * count <= decodedBudget;
+            }
+        }
     }
     CFRelease(source);
     return valid;
