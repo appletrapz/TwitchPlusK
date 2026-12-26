@@ -40,23 +40,38 @@ BOOL TPKChatEmoteCardMatches(id operation) {
     return CardIdentifier(operation) != nil && TPKChatAppearanceConfig.sharedConfig.nativeEmotesEnabled;
 }
 
+// Match the complete synthetic identifier, including the image URL and aspect
+// ratio. Do not match a name: different channels can use the same emote name.
+static TPKEmoteDescriptor *CardEntryInView(NSString *identifier, TPKEmoteCatalogView *view,
+                                           NSArray<NSNumber *> *priority) {
+    for (NSNumber *provider in priority) {
+        for (TPKEmoteDescriptor *emote in [view allEmotesForProvider:(TPKEmoteProviderID)provider.integerValue]) {
+            for (NSString *image in emote.imageURLs.objectEnumerator) {
+                if ([identifier isEqualToString:TPKChatEmoteIdentifier([NSURL URLWithString:image], emote.nativeSize)])
+                    return emote;
+            }
+        }
+    }
+    return nil;
+}
+
 BOOL TPKChatEmoteCardFill(NSMutableDictionary *result, id operation) {
     if (!TPKChatEmoteCardMatches(operation)) return NO;
     NSString *identifier = CardIdentifier(operation);
     TPKEmoteCatalog *catalog = TPKEmoteCatalog.sharedCatalog;
     TPKEmoteDescriptor *entry = [CardEntries() objectForKey:identifier];
     if (!entry) {
-        for (NSNumber *provider in catalog.providerPriority) {
-            for (TPKEmoteDescriptor *emote in [catalog allEmotesForProvider:(TPKEmoteProviderID)provider.integerValue]) {
-                for (NSString *image in emote.imageURLs.objectEnumerator) {
-                    if ([identifier isEqualToString:TPKChatEmoteIdentifier([NSURL URLWithString:image], emote.nativeSize)]) {
-                        entry = emote;
-                        break;
-                    }
-                }
+        // Preserve the existing live-chat lookup, then consider the bounded
+        // room snapshots used by offline chat and the room-specific picker.
+        TPKEmoteCatalogView *active = catalog.view;
+        NSArray<NSNumber *> *priority = catalog.providerPriority;
+        entry = CardEntryInView(identifier, active, priority);
+        if (!entry) {
+            for (TPKEmoteCatalogView *room in [catalog residentRoomViews]) {
+                if (room == active) continue;
+                entry = CardEntryInView(identifier, room, priority);
                 if (entry) break;
             }
-            if (entry) break;
         }
     }
     if (!entry.emoteID.length || !entry.name.length) return NO;
