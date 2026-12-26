@@ -217,6 +217,9 @@ static NSString *tpk_bitrateText(long long bitrate) {
         [rows addObject:label];
     }
     _rows = [rows copy];
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(tpk_pauseSampling:) name:UIApplicationWillResignActiveNotification object:nil];
+    [center addObserver:self selector:@selector(tpk_resumeSampling:) name:UIApplicationDidBecomeActiveNotification object:nil];
     return self;
 }
 
@@ -250,11 +253,27 @@ static CGRect tpk_clampStatsFrame(CGRect frame, CGRect bounds) {
     if (!self.window) [self setOpen:NO];
 }
 
+- (void)tpk_pauseSampling:(NSNotification *)note {
+    (void)note;
+    [_timer invalidate];
+    _timer = nil;
+}
+
+- (void)tpk_resumeSampling:(NSNotification *)note {
+    (void)note;
+    if (!self.hidden && self.window) [self setOpen:YES];
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [_timer invalidate];
+}
+
 - (void)setOpen:(BOOL)open {
     self.hidden = !open;
     [_timer invalidate];
     _timer = nil;
-    if (!open) return;
+    if (!open || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
 
     _lastLatency = NAN;
     [self refreshStats];
@@ -466,11 +485,25 @@ static void tpk_registerHitTarget(UIView *view, UIButton *button, BOOL registere
         _view = view;
         _react = react;
         _lastLatency = NAN;
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserver:self selector:@selector(tpk_pauseSampling:) name:UIApplicationWillResignActiveNotification object:nil];
+        [center addObserver:self selector:@selector(tpk_resumeSampling:) name:UIApplicationDidBecomeActiveNotification object:nil];
     }
     return self;
 }
 
+- (void)tpk_pauseSampling:(NSNotification *)note {
+    (void)note;
+    [self stopTimer];
+}
+
+- (void)tpk_resumeSampling:(NSNotification *)note {
+    (void)note;
+    if (self.view.window) [self refresh];
+}
+
 - (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     [_timer invalidate];
 }
 
@@ -532,7 +565,7 @@ static void tpk_registerHitTarget(UIView *view, UIButton *button, BOOL registere
 }
 
 - (void)startTimer {
-    if (_timer || !_delay) return;
+    if (_timer || !_delay || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
     __weak typeof(self) weakSelf = self;
     _timer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
         TPKPlayerControlsState *state = weakSelf;
