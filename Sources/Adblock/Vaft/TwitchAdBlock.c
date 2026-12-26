@@ -1211,6 +1211,10 @@ static char *variant_for_resolution(const char *master, const char *master_url,
             long long area = variant_resolution_area(line_resolution);
             bool video_codec;
             bool audio_only = variant_is_audio_only(previous, &video_codec);
+            if (!require_video && !audio_only) {
+                previous = line;
+                continue;
+            }
             if (require_video && (audio_only || (!area && !video_codec))) {
                 tas_diag_log("VAFT_VARIANT_REJECTED", audio_only ? "reason=audio_only" : "reason=video_unconfirmed");
                 previous = line;
@@ -1930,10 +1934,18 @@ static bool continuity_parse(const char *text, TASContinuityPlaylist *result) {
     double date = NAN, duration = NAN;
     uint64_t discontinuity = 0;
     bool ok = copy != NULL;
+    bool has_sequence = false;
     char *save = NULL;
     for (char *line = ok ? strtok_r(copy, "\n", &save) : NULL; line && ok; line = strtok_r(NULL, "\n", &save)) {
         trim_manifest_line(line);
-        if (starts_with(line, "#EXT-X-MEDIA-SEQUENCE:")) result->sequence = strtoull(line + 22, NULL, 10);
+        if (starts_with(line, "#EXT-X-MEDIA-SEQUENCE:")) {
+            const char *number = line + sizeof("#EXT-X-MEDIA-SEQUENCE:") - 1;
+            char *end = NULL;
+            errno = 0;
+            uint64_t sequence = strtoull(number, &end, 10);
+            if (has_sequence || *number < '0' || *number > '9' || errno || !end || *end) ok = false;
+            else { result->sequence = sequence; has_sequence = true; }
+        }
         else if (starts_with(line, "#EXT-X-DISCONTINUITY-SEQUENCE:")) discontinuity = strtoull(line + 30, NULL, 10);
         else if (starts_with(line, "#EXT-X-TARGETDURATION:")) result->target = (unsigned)strtoul(line + 22, NULL, 10);
         else if (starts_with(line, "#EXT-X-VERSION:")) result->version = (unsigned)strtoul(line + 15, NULL, 10);
@@ -1967,7 +1979,7 @@ static bool continuity_parse(const char *text, TASContinuityPlaylist *result) {
         }
     }
     free(copy); free(map); free(pending);
-    if (!ok || !result->count || !result->target || result->sequence > UINT64_MAX - result->count) {
+    if (!ok || !has_sequence || !result->count || !result->target || result->sequence > UINT64_MAX - result->count) {
         continuity_playlist_clear(result);
         return false;
     }
@@ -2027,6 +2039,19 @@ static char *continuity_update(TASContinuity *state, const char *text, uint64_t 
         return strdup(text);
     }
     TASContinuityPlaylist *output = &state->output;
+    if (output->count && !state->rewriting && state->source == source) {
+        // A late response can have the same starting sequence but fewer
+        // segments, or an older timeline. Never move an active window backward.
+        TASContinuitySegment *old_last = &output->segments[output->count - 1];
+        TASContinuitySegment *new_last = &incoming.segments[incoming.count - 1];
+        if (incoming.sequence < output->sequence ||
+            incoming.sequence + incoming.count < output->sequence + output->count ||
+            new_last->date + new_last->duration < old_last->date + old_last->duration - 0.001) {
+            tas_diag_log("HLS_CONTINUITY_STALE", "reason=regressing_same_source_window");
+            continuity_playlist_clear(&incoming);
+            return continuity_render(output);
+        }
+    }
     if (!output->count || (!state->rewriting && state->source == source && incoming.sequence >= output->sequence)) {
         continuity_playlist_clear(output);
         *output = incoming;
