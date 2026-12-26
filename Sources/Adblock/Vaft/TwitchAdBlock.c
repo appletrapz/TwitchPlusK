@@ -1301,9 +1301,26 @@ static bool request_access_token(const char *channel, const char *player_type,
     return true;
 }
 
+// Adapted from ryanbr/TwitchAdSolutions VAFT v230 (MIT). Match actual
+// playlist tags, not arbitrary "stitched" substrings in signed media URLs.
 static bool has_ad_markers(const char *playlist) {
-    return contains(playlist, "stitched") ||
-           contains(playlist, "\"MIDROLL\"") || contains(playlist, "\"midroll\"");
+    if (!playlist) return false;
+    for (const char *line = playlist; *line;) {
+        const char *end = strchr(line, '\n');
+        if (!end) end = line + strlen(line);
+        size_t length = (size_t)(end - line);
+        if (starts_with(line, "#EXT-X-CUE-OUT") &&
+            (line[sizeof("#EXT-X-CUE-OUT") - 1] == ':' || line[sizeof("#EXT-X-CUE-OUT") - 1] == '\r' || line[sizeof("#EXT-X-CUE-OUT") - 1] == '\n' || line[sizeof("#EXT-X-CUE-OUT") - 1] == '\0' ||
+             line[sizeof("#EXT-X-CUE-OUT") - 1] == '-')) return true;
+        if (length && line[0] == '#' && starts_with(line, "#EXT-X-DATERANGE:")) {
+            const char *marker = strstr(line, "twitch-stitched");
+            if (marker && marker < end) return true;
+            marker = strstr(line, "stitched-ad");
+            if (marker && marker < end) return true;
+        }
+        line = *end ? end + 1 : end;
+    }
+    return false;
 }
 
 typedef struct {
