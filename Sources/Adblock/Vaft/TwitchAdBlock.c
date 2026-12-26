@@ -319,7 +319,6 @@ static TASStreamRef update_stream_master_locked(const char *channel, const char 
     }
     replace_owned_string(&stream->master_url, url);
     replace_owned_string(&stream->master_manifest, playlist);
-    clear_active_backup_locked(stream);
     stream->last_seen = now;
 
     TASStreamRef ref = {stream_index, stream->generation, true};
@@ -989,8 +988,8 @@ static void channel_from_master_url(const char *url, char *output, size_t capaci
     output[length] = '\0';
 }
 
-static void add_variant_route_locked(TASStreamRef ref, const char *url, time_t now) {
-    if (!stream_ref_matches_locked(ref) || !url || !url[0] || strlen(url) >= TAS_URL_CAPACITY) return;
+static size_t add_variant_route_locked(TASStreamRef ref, const char *url, time_t now) {
+    if (!stream_ref_matches_locked(ref) || !url || !url[0] || strlen(url) >= TAS_URL_CAPACITY) return TAS_MAX_VARIANT_ROUTES;
 
     size_t route_index = TAS_MAX_VARIANT_ROUTES;
     for (size_t i = 0; i < TAS_MAX_VARIANT_ROUTES; i++) {
@@ -1018,13 +1017,15 @@ static void add_variant_route_locked(TASStreamRef ref, const char *url, time_t n
     route->stream_index = ref.index;
     route->generation = ref.generation;
     route->last_seen = now;
+    return route_index;
 }
 
 static void register_variant_routes_locked(TASStreamRef ref, const char *master_url,
                                            const char *master) {
     if (!stream_ref_matches_locked(ref)) return;
-    clear_routes_for_stream_locked(ref.index);
-
+    // Retain continuity and cooldowns for unchanged variant URLs across master refreshes.
+    bool seen[TAS_MAX_VARIANT_ROUTES] = {false};
+    bool any = false;
     char *copy = strdup(master);
     if (!copy) return;
     time_t now = time(NULL);
@@ -1033,11 +1034,28 @@ static void register_variant_routes_locked(TASStreamRef ref, const char *master_
         trim_manifest_line(line);
         if (line[0] != '#' && contains(line, ".m3u8")) {
             char *absolute = absolute_url(master_url, line);
-            add_variant_route_locked(ref, absolute, now);
+            size_t index = add_variant_route_locked(ref, absolute, now);
+            if (index < TAS_MAX_VARIANT_ROUTES) { seen[index] = true; any = true; }
             free(absolute);
         }
     }
     free(copy);
+    // A malformed or empty master should not retire every known route.
+    if (!any) return;
+    TASStreamContext *stream = &g_streams[ref.index];
+    bool backup_seen = false;
+    for (size_t i = 0; i < TAS_MAX_VARIANT_ROUTES; i++) {
+        TASVariantRoute *route = &g_variant_routes[i];
+        if (!route->url[0] || route->stream_index != ref.index || route->generation != ref.generation) continue;
+        if (seen[i]) {
+            if (!strcmp(stream->backup_route_url, route->url)) backup_seen = true;
+            continue;
+        }
+        continuity_free(route->continuity[0]);
+        continuity_free(route->continuity[1]);
+        memset(route, 0, sizeof(*route));
+    }
+    if (!backup_seen) clear_active_backup_locked(stream);
 }
 
 static TASStreamRef stream_for_variant_locked(const char *url) {
@@ -2104,6 +2122,8 @@ static char *process_manifest_impl(const char *url, const char *playlist, bool c
     char channel[512];
     channel_from_master_url(url, channel, sizeof(channel));
     if (channel[0]) {
+        if (!starts_with(playlist, "#EXTM3U") || !contains(playlist, "#EXT-X-STREAM-INF:"))
+            return custom_scheme ? rewrite_manifest_urls(playlist, url, false) : strdup(playlist);
         bool exempt = master_ad_exempt(url);
         tas_diag_metric(TAS_DIAG_MASTER_MANIFEST, 1);
         if (tas_diagnostics_logging_enabled()) {
