@@ -158,6 +158,7 @@ static uint64_t g_next_stream_generation = 1;
 typedef struct {
     char url[4096];
     time_t created;
+    TASStreamRef owner;
 } TASAdSegment;
 
 static TASAdSegment g_ad_segments[TAS_MAX_AD_SEGMENTS];
@@ -232,6 +233,16 @@ static void clear_active_backup_locked(TASStreamContext *stream) {
 
 static void clear_stream_context_locked(size_t stream_index) {
     TASStreamContext *stream = &g_streams[stream_index];
+    // Retire synthetic segments belonging to this stream generation too.
+    // Lock order: stream state first, segment cache second.
+    pthread_mutex_lock(&g_ad_segment_lock);
+    for (size_t i = 0; i < TAS_MAX_AD_SEGMENTS; i++) {
+        TASAdSegment *segment = &g_ad_segments[i];
+        if (segment->owner.valid && segment->owner.index == stream_index &&
+            segment->owner.generation == stream->generation)
+            memset(segment, 0, sizeof(*segment));
+    }
+    pthread_mutex_unlock(&g_ad_segment_lock);
     clear_routes_for_stream_locked(stream_index);
     free(stream->master_url);
     free(stream->master_manifest);
@@ -361,7 +372,7 @@ static bool is_cached_ad_segment(const char *url) {
     return found;
 }
 
-static void remember_ad_segment(const char *base_url, const char *segment_url) {
+static void remember_ad_segment(const char *base_url, const char *segment_url, TASStreamRef owner) {
     if (!segment_url || !segment_url[0]) return;
     char cleaned[4096];
     copy_string(cleaned, sizeof(cleaned), segment_url);
@@ -374,12 +385,20 @@ static void remember_ad_segment(const char *base_url, const char *segment_url) {
         free(absolute);
         return;
     }
+    pthread_mutex_lock(&g_lock);
+    if (!stream_ref_matches_locked(owner) || g_streams[owner.index].ad_exempt) {
+        pthread_mutex_unlock(&g_lock);
+        free(absolute);
+        return;
+    }
     pthread_mutex_lock(&g_ad_segment_lock);
     size_t index = g_next_ad_segment++ % TAS_MAX_AD_SEGMENTS;
     copy_string(g_ad_segments[index].url, sizeof(g_ad_segments[index].url), absolute);
     g_ad_segments[index].created = time(NULL);
+    g_ad_segments[index].owner = owner;
     atomic_store_explicit(&g_ad_segment_last_seen, (long)g_ad_segments[index].created, memory_order_release);
     pthread_mutex_unlock(&g_ad_segment_lock);
+    pthread_mutex_unlock(&g_lock);
     free(absolute);
 }
 
@@ -1595,7 +1614,7 @@ static char *fetch_vaft_variant(const char *original_master, const char *channel
     return NULL;
 }
 
-static char *strip_ad_segments(const char *playlist, const char *base_url) {
+static char *strip_ad_segments(const char *playlist, const char *base_url, TASStreamRef owner) {
     char *copy = strdup(playlist);
     char *result = NULL;
     size_t length = 0;
@@ -1606,7 +1625,7 @@ static char *strip_ad_segments(const char *playlist, const char *base_url) {
     for (char *line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         trim_manifest_line(line);
         if (cache_next_uri && line[0] != '#') {
-            remember_ad_segment(base_url, line);
+            remember_ad_segment(base_url, line, owner);
             stripped_segments++;
             cache_next_uri = false;
         }
@@ -2041,7 +2060,7 @@ static char *process_manifest_impl(const char *url, const char *playlist, bool c
                              "action=use_original_and_suppress_known_ad_segments");
         }
         if (has_ad_markers(selected)) {
-            char *stripped = strip_ad_segments(selected, selected_base);
+            char *stripped = strip_ad_segments(selected, selected_base, stream.ref);
             free(selected);
             selected = stripped;
             filtered = true;
