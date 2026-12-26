@@ -1759,7 +1759,12 @@ static char *strip_ad_segments(const char *playlist, const char *base_url, TASSt
         if (starts_with(line, "#EXTINF") && !contains(line, ",live")) {
             cache_next_uri = true;
         }
-        if (starts_with(line, "#EXT-X-TWITCH-PREFETCH:")) continue;
+        // The maintained upstream suppresses both hint forms during an ad
+        // fallback. Leave actual PART entries alone until native LL-HLS
+        // continuity is verified; a partial segment cannot use the full
+        // synthetic-segment response safely.
+        if (starts_with(line, "#EXT-X-TWITCH-PREFETCH:") ||
+            starts_with(line, "#EXT-X-PRELOAD-HINT:")) continue;
         append_text(&result, &length, &capacity, line);
         append_text(&result, &length, &capacity, "\n");
     }
