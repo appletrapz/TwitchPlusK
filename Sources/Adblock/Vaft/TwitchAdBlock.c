@@ -26,7 +26,7 @@ typedef long NSInteger;
 #define TAS_SCHEME "tashttps"
 #define TAS_CLIENT_ID "kimne78kx3ncx6brgo4mv6wki5h1ko"
 #define TAS_TOKEN_HASH "ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9"
-#define TAS_PLAYER_TYPE_COUNT 3
+#define TAS_PLAYER_TYPE_COUNT 7
 #define TAS_MAX_AD_SEGMENTS 256
 #define TAS_MAX_STREAMS 8
 #define TAS_MAX_VARIANT_ROUTES 256
@@ -108,7 +108,18 @@ static char g_integrity[4096];
 static char g_device_id[512];
 static char g_client_version[512];
 static char g_client_session[512];
-static const char *g_player_types[TAS_PLAYER_TYPE_COUNT] = {"embed", "popout", "autoplay"};
+// Candidate order and platform pairs from the maintained MIT VAFT v230.
+// The old Android autoplay fallback is deliberately excluded: upstream
+// reports that its rendition switches can strand the player buffering.
+static const char *g_player_types[TAS_PLAYER_TYPE_COUNT] = {
+    "site", "site-IOS", "channel_home_live", "dashboard", "popout", "mobile_web", "embed"
+};
+static const char *g_token_player_types[TAS_PLAYER_TYPE_COUNT] = {
+    "site", "site", "channel_home_live", "dashboard", "popout", "mobile_web", "embed"
+};
+static const char *g_token_platforms[TAS_PLAYER_TYPE_COUNT] = {
+    "web", "ios", "web", "web", "web", "web", "web"
+};
 
 typedef struct {
     bool active;
@@ -1290,10 +1301,12 @@ static bool fetch_bytes(const char *url, id *data, id *response) {
     return success;
 }
 
-static bool request_access_token(const char *channel, const char *player_type,
+static bool request_access_token(const char *channel, size_t candidate,
                                  char *signature, size_t signature_capacity,
                                  char *token, size_t token_capacity) {
-    const char *platform = strcmp(player_type, "autoplay") == 0 ? "android" : "web";
+    if (candidate >= TAS_PLAYER_TYPE_COUNT) return false;
+    const char *player_type = g_token_player_types[candidate];
+    const char *platform = g_token_platforms[candidate];
     char json[8192];
     snprintf(json, sizeof(json),
         "{\"operationName\":\"PlaybackAccessToken\",\"variables\":{\"isLive\":true,"
@@ -1549,7 +1562,7 @@ static char *load_backup_master(const char *original_master, const char *channel
 
     char signature[4096];
     char token[16384];
-    if (!request_access_token(channel, g_player_types[index], signature, sizeof(signature), token, sizeof(token))) {
+    if (!request_access_token(channel, index, signature, sizeof(signature), token, sizeof(token))) {
         return NULL;
     }
     char *master_url = usher_with_token(original_master, signature, token);
@@ -1677,13 +1690,7 @@ static char *fetch_vaft_variant(const char *original_master, const char *channel
                      has_ads ? "yes" : "no");
             tas_diag_log_url("VAFT_CANDIDATE", variant_url, candidate_detail);
 
-            if (variant && player_index == 0) {
-                free(fallback);
-                free(fallback_url);
-                fallback = strdup(variant);
-                fallback_url = strdup(variant_url);
-                fallback_type = g_player_types[player_index];
-            } else if (variant && player_index == TAS_PLAYER_TYPE_COUNT - 1 && !fallback) {
+            if (variant && !fallback) {
                 fallback = strdup(variant);
                 fallback_url = strdup(variant_url);
                 fallback_type = g_player_types[player_index];
