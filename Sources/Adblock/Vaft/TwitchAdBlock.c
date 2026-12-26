@@ -103,11 +103,7 @@ static size_t data_length(id data) {
 }
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static char g_authorization[4096];
-static char g_integrity[4096];
-static char g_device_id[512];
-static char g_client_version[512];
-static char g_client_session[512];
+static char g_backup_device_id[33];
 // Candidate order and platform pairs from the maintained MIT VAFT v230.
 // The old Android autoplay fallback is deliberately excluded: upstream
 // reports that its rendition switches can strand the player buffering.
@@ -200,6 +196,7 @@ static void channel_from_master_url(const char *url, char *output, size_t capaci
 static TASStreamRef stream_for_variant_locked(const char *url);
 static char *process_manifest(const char *url, const char *playlist, bool custom_scheme, id owner, const void *cancel_key);
 static id protocol_session(void);
+static id backup_session(void);
 static id manifest_worker_queue(void);
 
 static void copy_string(char *destination, size_t capacity, const char *source) {
@@ -427,137 +424,6 @@ static char *copy_data_text(id data) {
     return result;
 }
 
-static void cache_header(id request, const char *header, char *destination, size_t capacity) {
-    id value = msg1(request, "valueForHTTPHeaderField:", nsstr(header));
-    const char *string = utf8(value);
-    if (string && string[0]) copy_string(destination, capacity, string);
-}
-
-static void cache_twitch_headers(id request) {
-    pthread_mutex_lock(&g_lock);
-    cache_header(request, "Authorization", g_authorization, sizeof(g_authorization));
-    cache_header(request, "Client-Integrity", g_integrity, sizeof(g_integrity));
-    cache_header(request, "X-Device-Id", g_device_id, sizeof(g_device_id));
-    if (!g_device_id[0]) cache_header(request, "Device-ID", g_device_id, sizeof(g_device_id));
-    cache_header(request, "Client-Version", g_client_version, sizeof(g_client_version));
-    cache_header(request, "Client-Session-Id", g_client_session, sizeof(g_client_session));
-    pthread_mutex_unlock(&g_lock);
-}
-
-static bool json_space(char value) {
-    return value == ' ' || value == '\t' || value == '\r' || value == '\n';
-}
-
-static char *replace_json_string(char *source, const char *key, const char *replacement) {
-    if (!source || !key || !replacement) return source;
-    char needle[256];
-    snprintf(needle, sizeof(needle), "\"%s\"", key);
-    size_t source_length = strlen(source);
-    size_t replacement_length = strlen(replacement);
-    size_t capacity = source_length + 64;
-    size_t length = 0;
-    char *result = calloc(capacity, 1);
-    if (!result) return source;
-
-    const char *cursor = source;
-    const char *match;
-    bool changed = false;
-    while ((match = strstr(cursor, needle))) {
-        const char *colon = match + strlen(needle);
-        while (json_space(*colon)) colon++;
-        if (*colon != ':') {
-            size_t chunk = (size_t)(colon - cursor);
-            if (length + chunk + 1 > capacity) {
-                capacity = (length + chunk + 1) * 2;
-                result = realloc(result, capacity);
-            }
-            memcpy(result + length, cursor, chunk);
-            length += chunk;
-            cursor = colon;
-            continue;
-        }
-        const char *quote = colon + 1;
-        while (json_space(*quote)) quote++;
-        if (*quote != '"') {
-            size_t chunk = (size_t)(quote - cursor);
-            if (length + chunk + 1 > capacity) {
-                capacity = (length + chunk + 1) * 2;
-                result = realloc(result, capacity);
-            }
-            memcpy(result + length, cursor, chunk);
-            length += chunk;
-            cursor = quote;
-            continue;
-        }
-        const char *value = quote + 1;
-        const char *end = value;
-        while (*end && (*end != '"' || (end > value && end[-1] == '\\'))) end++;
-        if (!*end) break;
-        size_t prefix = (size_t)(value - cursor);
-        size_t needed = length + prefix + replacement_length + 1;
-        if (needed > capacity) {
-            capacity = needed * 2;
-            result = realloc(result, capacity);
-        }
-        memcpy(result + length, cursor, prefix);
-        length += prefix;
-        memcpy(result + length, replacement, replacement_length);
-        length += replacement_length;
-        cursor = end;
-        changed = true;
-    }
-    size_t tail = strlen(cursor);
-    if (length + tail + 1 > capacity) {
-        capacity = length + tail + 1;
-        result = realloc(result, capacity);
-    }
-    memcpy(result + length, cursor, tail + 1);
-    if (!changed) {
-        free(result);
-        return source;
-    }
-    free(source);
-    return result;
-}
-
-static id normalized_graphql_body(id body) {
-    char *json = copy_data_text(body);
-    if (!json) return body;
-    if (!(contains(json, "PlaybackAccessToken") || contains(json, "StreamAccessToken") ||
-          contains(json, "streamPlaybackAccessToken"))) {
-        free(json);
-        return body;
-    }
-    tas_diag_metric(TAS_DIAG_GRAPHQL_REWRITE, 1);
-    tas_diag_log("GQL_REWRITE", "Playback access-token request playerType normalized to popout");
-    json = replace_json_string(json, "playerType", "popout");
-    id result = data_from_bytes(json, strlen(json));
-    free(json);
-    return result ?: body;
-}
-
-static id normalized_graphql_request_copy(id original) {
-    if (!original) return nil;
-    if (!TPKAdblockEnabledFast()) return nil;
-    id url = msg0(original, "URL");
-    const char *host = utf8(msg0(url, "host"));
-    if (!host || strcmp(host, "gql.twitch.tv") != 0) return nil;
-
-    cache_twitch_headers(original);
-    id body = msg0(original, "HTTPBody");
-    if (!body) return nil;
-    char *json = copy_data_text(body);
-    bool is_playback_token = json &&
-        (contains(json, "PlaybackAccessToken") || contains(json, "StreamAccessToken") ||
-         contains(json, "streamPlaybackAccessToken"));
-    free(json);
-    if (!is_playback_token) return nil;
-
-    id request = msg0(original, "mutableCopy");
-    vmsg1(request, "setHTTPBody:", normalized_graphql_body(body));
-    return request;
-}
-
 static char *remove_query_parameter(const char *url, const char *name) {
     const char *question = strchr(url, '?');
     if (!question) return strdup(url);
@@ -639,7 +505,7 @@ static id fetch_on_worker(id request, id *response, id *error) {
     if (!result) return nil;
     atomic_init(&result->references, 2);
     result->finished = dispatch_semaphore_create(0);
-    id task = objc_retain(((id (*)(id, SEL, id, id))objc_msgSend)(protocol_session(),
+    id task = objc_retain(((id (*)(id, SEL, id, id))objc_msgSend)(backup_session(),
         sel_registerName("dataTaskWithRequest:completionHandler:"), request,
         (id)^(id data, id reply, id failure) {
             result->data = objc_retain(data);
@@ -791,6 +657,22 @@ static id protocol_session(void) {
     return session;
 }
 
+// Keep the primary authenticated player request unchanged. Only explicit
+// VAFT backup requests use an isolated, credential-free ephemeral session.
+static id backup_session(void) {
+    static id session;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        id config = msg0((id)objc_getClass("NSURLSessionConfiguration"), "ephemeralSessionConfiguration");
+        vmsg1(config, "setHTTPCookieStorage:", nil);
+        vmsg1(config, "setURLCredentialStorage:", nil);
+        vmsg1(config, "setURLCache:", nil);
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(config, sel_registerName("setHTTPShouldSetCookies:"), NO);
+        session = objc_retain(msg1((id)objc_getClass("NSURLSession"), "sessionWithConfiguration:", config));
+    });
+    return session;
+}
+
 static void protocol_start_loading(id self, SEL command) {
     (void)command;
     id original = msg0(self, "request");
@@ -813,9 +695,6 @@ static void protocol_start_loading(id self, SEL command) {
         vmsg1(request, "setURL:", nsurl(network_url));
         free(network_url);
     }
-    cache_twitch_headers(request);
-    id body = msg0(request, "HTTPBody");
-    if (body) vmsg1(request, "setHTTPBody:", normalized_graphql_body(body));
 
     if (original_url && is_twitch_hls_url(original_url)) {
         tas_diag_metric(TAS_DIAG_HLS_INTERCEPTED, 1);
@@ -1339,17 +1218,13 @@ static bool request_access_token(const char *channel, size_t candidate,
     id request = make_internal_request("https://gql.twitch.tv/gql", "POST");
     vmsg2(request, "setValue:forHTTPHeaderField:", nsstr("application/json"), nsstr("Content-Type"));
     pthread_mutex_lock(&g_lock);
-    if (!g_device_id[0]) {
+    if (!g_backup_device_id[0]) {
         static const char alphabet[] = "abcdefghijklmnopqrstuvwxyz0123456789";
-        for (size_t i = 0; i < 32; i++) g_device_id[i] = alphabet[arc4random_uniform(36)];
-        g_device_id[32] = '\0';
+        for (size_t i = 0; i < 32; i++) g_backup_device_id[i] = alphabet[arc4random_uniform(36)];
+        g_backup_device_id[32] = '\0';
     }
     vmsg2(request, "setValue:forHTTPHeaderField:", nsstr(TAS_CLIENT_ID), nsstr("Client-Id"));
-    if (g_device_id[0]) vmsg2(request, "setValue:forHTTPHeaderField:", nsstr(g_device_id), nsstr("X-Device-Id"));
-    if (g_authorization[0]) vmsg2(request, "setValue:forHTTPHeaderField:", nsstr(g_authorization), nsstr("Authorization"));
-    if (g_integrity[0]) vmsg2(request, "setValue:forHTTPHeaderField:", nsstr(g_integrity), nsstr("Client-Integrity"));
-    if (g_client_version[0]) vmsg2(request, "setValue:forHTTPHeaderField:", nsstr(g_client_version), nsstr("Client-Version"));
-    if (g_client_session[0]) vmsg2(request, "setValue:forHTTPHeaderField:", nsstr(g_client_session), nsstr("Client-Session-Id"));
+    vmsg2(request, "setValue:forHTTPHeaderField:", nsstr(g_backup_device_id), nsstr("X-Device-Id"));
     pthread_mutex_unlock(&g_lock);
     vmsg1(request, "setHTTPBody:", data_from_bytes(json, strlen(json)));
 
@@ -2553,20 +2428,15 @@ static id session_with_configuration_delegate_queue(id self, SEL command, id con
 }
 
 static id data_task_with_request(id self, SEL command, id original) {
-    id replacement = normalized_graphql_request_copy(original);
-    id task = ((id (*)(id, SEL, id))g_original_data_task_request)(
-        self, command, replacement ?: original);
+    id task = ((id (*)(id, SEL, id))g_original_data_task_request)(self, command, original);
     tas_diag_observe_task(task);
-    if (replacement) objc_release(replacement);
     return task;
 }
 
 static id data_task_with_request_completion(id self, SEL command, id original, id completion) {
-    id replacement = normalized_graphql_request_copy(original);
     id task = ((id (*)(id, SEL, id, id))g_original_data_task_request_completion)(
-        self, command, replacement ?: original, tas_diag_segment_completion(original, completion));
+        self, command, original, tas_diag_segment_completion(original, completion));
     tas_diag_observe_task(task);
-    if (replacement) objc_release(replacement);
     return task;
 }
 
