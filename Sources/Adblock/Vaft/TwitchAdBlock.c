@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -916,18 +917,40 @@ static char *https_scheme_url(const char *value) {
     return strdup(value);
 }
 
+// HLS attributes are comma-separated except inside quoted values (CODECS,
+// URI, etc.). Match the complete attribute key rather than a substring.
 static void parse_attribute(const char *line, const char *name, char *output, size_t capacity) {
+    if (!capacity) return;
     output[0] = '\0';
-    const char *start = strstr(line, name);
-    if (!start) return;
-    start += strlen(name);
-    if (*start == '"') start++;
-    const char *end = start;
-    while (*end && *end != ',' && *end != '"' && *end != '\r' && *end != '\n') end++;
-    size_t length = (size_t)(end - start);
-    if (length >= capacity) length = capacity - 1;
-    memcpy(output, start, length);
-    output[length] = '\0';
+    const char *cursor = strchr(line, ':');
+    if (!cursor) return;
+    size_t key_length = strlen(name);
+    cursor++;
+    while (*cursor && *cursor != '\r' && *cursor != '\n') {
+        while (*cursor == ',' || *cursor == ' ' || *cursor == '\t') cursor++;
+        if (!*cursor || *cursor == '\r' || *cursor == '\n') break;
+        bool match = strncmp(cursor, name, key_length) == 0;
+        const char *value = match ? cursor + key_length : NULL;
+        const char *end = cursor;
+        bool quoted = false;
+        while (*end && *end != '\r' && *end != '\n') {
+            if (*end == '"') quoted = !quoted;
+            if (*end == ',' && !quoted) break;
+            end++;
+        }
+        if (match && !quoted) {
+            if (value < end && *value == '"') {
+                value++;
+                if (end > value && end[-1] == '"') end--;
+            }
+            size_t length = (size_t)(end - value);
+            if (length >= capacity) return;
+            memcpy(output, value, length);
+            output[length] = '\0';
+            return;
+        }
+        cursor = end;
+    }
 }
 
 static void trim_manifest_line(char *line) {
@@ -1082,9 +1105,29 @@ static bool variant_is_audio_only(const char *attributes, bool *video_codec) {
     return !strcmp(video, "audio_only") || !strcmp(name, "audio_only") || (audio_codec && !*video_codec);
 }
 
+// Scan all CODECS entries, including audio-first lists. Native IVS has no
+// verified browser-style decoder-reset contract; refuse known cross-family swaps.
+static int variant_codec_family(const char *attributes) {
+    char codecs[512];
+    parse_attribute(attributes, "CODECS=", codecs, sizeof(codecs));
+    char *save = NULL;
+    for (char *codec = strtok_r(codecs, ",", &save); codec; codec = strtok_r(NULL, ",", &save)) {
+        while (*codec == ' ' || *codec == '\t') codec++;
+        if (starts_with(codec, "avc1") || starts_with(codec, "avc3")) return 1;
+        if (starts_with(codec, "hvc1") || starts_with(codec, "hev1")) return 2;
+        if (starts_with(codec, "av01")) return 3;
+        if (starts_with(codec, "vp09")) return 4;
+        if (starts_with(codec, "vp08")) return 5;
+        if (starts_with(codec, "dvh1") || starts_with(codec, "dvhe")) return 6;
+        if (starts_with(codec, "mp4v")) return 7;
+    }
+    return 0;
+}
+
 static bool variant_metadata(const char *master, const char *master_url, const char *variant_url,
                              char *resolution, size_t resolution_capacity,
-                             char *framerate, size_t framerate_capacity, bool *audio_only) {
+                             char *framerate, size_t framerate_capacity, bool *audio_only,
+                             int *codec_family, char *video_group, size_t group_capacity) {
     char *copy = strdup(master);
     char *save = NULL;
     char *previous = NULL;
@@ -1098,6 +1141,8 @@ static bool variant_metadata(const char *master, const char *master_url, const c
                 parse_attribute(previous, "FRAME-RATE=", framerate, framerate_capacity);
                 bool video_codec;
                 *audio_only = variant_is_audio_only(previous, &video_codec);
+                *codec_family = variant_codec_family(previous);
+                parse_attribute(previous, "VIDEO=", video_group, group_capacity);
                 found = true;
                 free(absolute);
                 break;
@@ -1111,14 +1156,14 @@ static bool variant_metadata(const char *master, const char *master_url, const c
 }
 
 static char *variant_for_resolution(const char *master, const char *master_url,
-                                    const char *resolution, const char *framerate, bool require_video) {
+                                    const char *resolution, const char *framerate, bool require_video,
+                                    int target_family, const char *video_group) {
     char *copy = strdup(master);
     char *save = NULL;
     char *previous = NULL;
-    char *closest = NULL;
-    long long closest_difference = INT64_MAX;
-    char *resolution_match = NULL;
-    char *exact = NULL;
+    char *best = NULL;
+    int best_tier = INT_MAX, best_rank = INT_MAX;
+    long long best_difference = INT64_MAX;
     long long target_area = variant_resolution_area(resolution);
     for (char *line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         trim_manifest_line(line);
@@ -1135,31 +1180,35 @@ static char *variant_for_resolution(const char *master, const char *master_url,
                 previous = line;
                 continue;
             }
-            char *absolute = absolute_url(master_url, line);
-            if (resolution[0] && strcmp(line_resolution, resolution) == 0) {
-                if (!resolution_match) resolution_match = strdup(absolute);
-                if (!framerate[0] || strcmp(line_framerate, framerate) == 0) {
-                    exact = strdup(absolute);
-                    free(absolute);
-                    break;
-                }
+            int family = variant_codec_family(previous);
+            if (target_family && family && family != target_family) {
+                previous = line;
+                continue;
             }
+            int tier = target_family && !family ? 1 : 0;
+            char group[128];
+            parse_attribute(previous, "VIDEO=", group, sizeof(group));
+            bool exact_resolution = resolution[0] && !strcmp(line_resolution, resolution);
+            int rank = exact_resolution ? ((!framerate[0] || !strcmp(line_framerate, framerate)) ? 0 : 1)
+                : (video_group[0] && !strcmp(group, video_group) ? 2 : 3);
             long long difference = require_video && !area ? INT64_MAX :
                                    (target_area && area ? llabs(area - target_area) : 0);
-            if (!closest || difference < closest_difference) {
-                free(closest);
-                closest = strdup(absolute);
-                closest_difference = difference;
+            if (!best || tier < best_tier || (tier == best_tier &&
+                (rank < best_rank || (rank == best_rank && difference < best_difference)))) {
+                char *absolute = absolute_url(master_url, line);
+                if (absolute) {
+                    free(best);
+                    best = absolute;
+                    best_tier = tier;
+                    best_rank = rank;
+                    best_difference = difference;
+                }
             }
-            free(absolute);
         }
         previous = line;
     }
-    char *result = exact ?: resolution_match ?: closest;
-    if (result != resolution_match) free(resolution_match);
-    if (result != closest) free(closest);
     free(copy);
-    return result;
+    return best;
 }
 
 static char *url_encode(const char *value) {
@@ -1535,6 +1584,7 @@ static char *load_backup_master(const char *original_master, const char *channel
 static char *fetch_vaft_variant(const char *original_master, const char *channel,
                                 const char *resolution, const char *framerate,
                                 TASStreamRef stream_ref, bool require_video,
+                                int codec_family, const char *video_group,
                                 char **selected_base_out) {
     char *fallback = NULL;
     char *fallback_url = NULL;
@@ -1552,7 +1602,7 @@ static char *fetch_vaft_variant(const char *original_master, const char *channel
                 free(master_url);
                 break;
             }
-            char *variant_url = variant_for_resolution(master, master_url, resolution, framerate, require_video);
+            char *variant_url = variant_for_resolution(master, master_url, resolution, framerate, require_video, codec_family, video_group);
             if (!variant_url) tas_diag_log("VAFT_VARIANT_UNAVAILABLE", "reason=no_eligible_variant action=try_next_existing_candidate");
             free(master);
             free(master_url);
@@ -2038,8 +2088,11 @@ static char *process_manifest_impl(const char *url, const char *playlist, bool c
                          url, manifest_detail);
     }
     bool original_audio_only = false;
+    int codec_family = 0;
+    char video_group[128] = "";
     variant_metadata(stream.master_manifest, stream.master_url, url,
-                     resolution, sizeof(resolution), framerate, sizeof(framerate), &original_audio_only);
+                     resolution, sizeof(resolution), framerate, sizeof(framerate), &original_audio_only,
+                     &codec_family, video_group, sizeof(video_group));
 
     char *selected = NULL;
     char *selected_base = NULL;
@@ -2061,7 +2114,7 @@ static char *process_manifest_impl(const char *url, const char *playlist, bool c
         }
         if (!selected && stream.master_url[0] && stream.channel[0]) {
             selected = fetch_vaft_variant(stream.master_url, stream.channel, resolution, framerate,
-                                          stream.ref, !original_audio_only, &selected_base);
+                                          stream.ref, !original_audio_only, codec_family, video_group, &selected_base);
         }
         if (fetch_cancelled()) {
             free(selected);
