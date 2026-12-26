@@ -119,6 +119,8 @@ typedef struct {
     char *master_url;
     char *master_manifest;
     char *backup_variant_url;
+    char backup_route_url[TAS_URL_CAPACITY];
+    size_t preferred_player_plus_one;
     char backup_player_type[64];
     time_t backup_created;
     char *backup_masters[TAS_PLAYER_TYPE_COUNT];
@@ -133,6 +135,7 @@ typedef struct {
     size_t stream_index;
     uint64_t generation;
     time_t last_seen;
+    double next_backup_search;
     TASContinuity *continuity[2];
 } TASVariantRoute;
 
@@ -228,6 +231,7 @@ static void clear_routes_for_stream_locked(size_t stream_index) {
 static void clear_active_backup_locked(TASStreamContext *stream) {
     free(stream->backup_variant_url);
     stream->backup_variant_url = NULL;
+    stream->backup_route_url[0] = '\0';
     stream->backup_player_type[0] = '\0';
     stream->backup_created = 0;
 }
@@ -311,9 +315,10 @@ static TASStreamRef update_stream_master_locked(const char *channel, const char 
     return ref;
 }
 
-static void clear_active_backup(TASStreamRef ref) {
+static void clear_active_backup(TASStreamRef ref, const char *route_url) {
     pthread_mutex_lock(&g_lock);
-    if (stream_ref_matches_locked(ref)) clear_active_backup_locked(&g_streams[ref.index]);
+    if (stream_ref_matches_locked(ref) && !strcmp(g_streams[ref.index].backup_route_url, route_url))
+        clear_active_backup_locked(&g_streams[ref.index]);
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -996,6 +1001,7 @@ static void add_variant_route_locked(TASStreamRef ref, const char *url, time_t n
         continuity_free(route->continuity[0]);
         continuity_free(route->continuity[1]);
         route->continuity[0] = route->continuity[1] = NULL;
+        route->next_backup_search = 0;
     }
     copy_string(route->url, sizeof(route->url), url);
     route->stream_index = ref.index;
@@ -1056,9 +1062,10 @@ static bool snapshot_stream_for_variant(const char *url, TASStreamSnapshot *snap
     snapshot->ad_exempt = stream->ad_exempt;
     copy_string(snapshot->channel, sizeof(snapshot->channel), stream->channel);
     copy_string(snapshot->master_url, sizeof(snapshot->master_url), stream->master_url);
-    copy_string(snapshot->backup_variant_url, sizeof(snapshot->backup_variant_url),
-                stream->backup_variant_url);
-    snapshot->backup_created = stream->backup_created;
+    if (!strcmp(stream->backup_route_url, url)) {
+        copy_string(snapshot->backup_variant_url, sizeof(snapshot->backup_variant_url), stream->backup_variant_url);
+        snapshot->backup_created = stream->backup_created;
+    }
     snapshot->master_manifest = stream->master_manifest ? strdup(stream->master_manifest) : NULL;
     pthread_mutex_unlock(&g_lock);
     return snapshot->master_manifest != NULL;
@@ -1581,7 +1588,42 @@ static char *load_backup_master(const char *original_master, const char *channel
     return master;
 }
 
-static char *fetch_vaft_variant(const char *original_master, const char *channel,
+// Upstream avoids repeated searches after exhausting alternatives. Bound the
+// iOS retry window per rendition so independent quality switches do not race.
+static bool claim_backup_search(TASStreamRef ref, const char *url) {
+    bool allowed = false;
+    double now = monotonic_seconds();
+    pthread_mutex_lock(&g_lock);
+    if (stream_ref_matches_locked(ref) && !g_streams[ref.index].ad_exempt) {
+        for (size_t i = 0; i < TAS_MAX_VARIANT_ROUTES; i++) {
+            TASVariantRoute *route = &g_variant_routes[i];
+            if (route->generation != ref.generation || strcmp(route->url, url)) continue;
+            if (now >= route->next_backup_search) {
+                route->next_backup_search = now + 20.0;
+                allowed = true;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return allowed;
+}
+
+static void reset_backup_search(TASStreamRef ref, const char *url) {
+    pthread_mutex_lock(&g_lock);
+    if (stream_ref_matches_locked(ref)) {
+        for (size_t i = 0; i < TAS_MAX_VARIANT_ROUTES; i++) {
+            TASVariantRoute *route = &g_variant_routes[i];
+            if (route->generation == ref.generation && !strcmp(route->url, url)) {
+                route->next_backup_search = 0;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+static char *fetch_vaft_variant(const char *original_master, const char *channel, const char *route_url,
                                 const char *resolution, const char *framerate,
                                 TASStreamRef stream_ref, bool require_video,
                                 int codec_family, const char *video_group,
@@ -1591,7 +1633,16 @@ static char *fetch_vaft_variant(const char *original_master, const char *channel
     const char *fallback_type = NULL;
     *selected_base_out = NULL;
 
-    for (size_t player_index = 0; player_index < TAS_PLAYER_TYPE_COUNT && fetch_budget_available(); player_index++) {
+    // Keep the last successful player type for this channel generation, even
+    // after returning to the main playlist. No extra probe on clean polls.
+    size_t preferred = TAS_PLAYER_TYPE_COUNT;
+    pthread_mutex_lock(&g_lock);
+    if (stream_ref_matches_locked(stream_ref) && g_streams[stream_ref.index].preferred_player_plus_one)
+        preferred = g_streams[stream_ref.index].preferred_player_plus_one - 1;
+    pthread_mutex_unlock(&g_lock);
+    for (size_t order = 0; order < TAS_PLAYER_TYPE_COUNT && fetch_budget_available(); order++) {
+        size_t player_index = preferred < TAS_PLAYER_TYPE_COUNT
+            ? (order == 0 ? preferred : (order <= preferred ? order - 1 : order)) : order;
         for (size_t attempt = 0; attempt < 2 && fetch_budget_available(); attempt++) {
             bool was_cached = false;
             char *master_url = NULL;
@@ -1643,6 +1694,8 @@ static char *fetch_vaft_variant(const char *original_master, const char *channel
                 if (stream_ref_matches_locked(stream_ref)) {
                     TASStreamContext *stream = &g_streams[stream_ref.index];
                     replace_owned_string(&stream->backup_variant_url, variant_url);
+                    copy_string(stream->backup_route_url, sizeof(stream->backup_route_url), route_url);
+                    stream->preferred_player_plus_one = player_index + 1;
                     copy_string(stream->backup_player_type, sizeof(stream->backup_player_type),
                                 g_player_types[player_index]);
                     stream->backup_created = time(NULL);
@@ -2108,12 +2161,12 @@ static char *process_manifest_impl(const char *url, const char *playlist, bool c
                     selected_base = strdup(stream.backup_variant_url);
                 } else {
                     free(candidate);
-                    clear_active_backup(stream.ref);
+                    clear_active_backup(stream.ref, url);
                 }
             }
         }
-        if (!selected && stream.master_url[0] && stream.channel[0]) {
-            selected = fetch_vaft_variant(stream.master_url, stream.channel, resolution, framerate,
+        if (!selected && stream.master_url[0] && stream.channel[0] && claim_backup_search(stream.ref, url)) {
+            selected = fetch_vaft_variant(stream.master_url, stream.channel, url, resolution, framerate,
                                           stream.ref, !original_audio_only, codec_family, video_group, &selected_base);
         }
         if (fetch_cancelled()) {
@@ -2136,7 +2189,8 @@ static char *process_manifest_impl(const char *url, const char *playlist, bool c
             filtered = true;
         }
     } else {
-        clear_active_backup(stream.ref);
+        clear_active_backup(stream.ref, url);
+        reset_backup_search(stream.ref, url);
         selected = strdup(playlist);
         selected_base = strdup(url);
     }
