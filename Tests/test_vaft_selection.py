@@ -68,7 +68,10 @@ int main(void) {
     assert(!url);
     url = variant_for_resolution("#EXTM3U\n#EXT-X-STREAM-INF:CODECS=\"mp4a.40.2\",VIDEO=\"audio_only\"\nhttps://cdn.test/audio.m3u8\n", "", "1920x1080", "60", true, 1, "");
     assert(!url);
-    puts("16 VAFT parser and rendition checks passed");
+    // Audio-only playback should not select a video rendition, even when first.
+    url = variant_for_resolution("#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1920x1080,CODECS=\"avc1.640028\"\nhttps://cdn.test/v.m3u8\n#EXT-X-STREAM-INF:CODECS=\"mp4a.40.2\",VIDEO=\"audio_only\"\nhttps://cdn.test/a.m3u8\n", "", "", "", false, 0, "audio_only");
+    assert(url && !strcmp(url, "https://cdn.test/a.m3u8")); free(url);
+    puts("17 VAFT parser and rendition checks passed");
 }
 '''
 with tempfile.TemporaryDirectory() as folder:
