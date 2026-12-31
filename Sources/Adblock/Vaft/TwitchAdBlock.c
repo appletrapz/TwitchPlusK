@@ -126,6 +126,10 @@ typedef struct {
     char *master_url;
     char *master_manifest;
     char *backup_variant_url;
+    char *backup_playlist;
+    double backup_playlist_at;
+    uint64_t backup_job_ticket;
+    char backup_job_route[TAS_URL_CAPACITY];
     char backup_route_url[TAS_URL_CAPACITY];
     size_t preferred_player_plus_one;
     char backup_player_type[64];
@@ -165,6 +169,7 @@ typedef struct {
 static TASStreamContext g_streams[TAS_MAX_STREAMS];
 static TASVariantRoute g_variant_routes[TAS_MAX_VARIANT_ROUTES];
 static uint64_t g_next_stream_generation = 1;
+static uint64_t g_next_backup_ticket = 1;
 
 typedef struct {
     char url[4096];
@@ -239,6 +244,9 @@ static void clear_routes_for_stream_locked(size_t stream_index) {
 static void clear_active_backup_locked(TASStreamContext *stream) {
     free(stream->backup_variant_url);
     stream->backup_variant_url = NULL;
+    free(stream->backup_playlist);
+    stream->backup_playlist = NULL;
+    stream->backup_playlist_at = 0;
     stream->backup_route_url[0] = '\0';
     stream->backup_player_type[0] = '\0';
     stream->backup_created = 0;
@@ -260,6 +268,7 @@ static void clear_stream_context_locked(size_t stream_index) {
     free(stream->master_url);
     free(stream->master_manifest);
     free(stream->backup_variant_url);
+    free(stream->backup_playlist);
     for (size_t i = 0; i < TAS_PLAYER_TYPE_COUNT; i++) {
         free(stream->backup_masters[i]);
         free(stream->backup_master_urls[i]);
@@ -324,8 +333,14 @@ static TASStreamRef update_stream_master_locked(const char *channel, const char 
 
 static void clear_active_backup(TASStreamRef ref, const char *route_url) {
     pthread_mutex_lock(&g_lock);
-    if (stream_ref_matches_locked(ref) && !strcmp(g_streams[ref.index].backup_route_url, route_url))
-        clear_active_backup_locked(&g_streams[ref.index]);
+    if (stream_ref_matches_locked(ref)) {
+        TASStreamContext *stream = &g_streams[ref.index];
+        if (!strcmp(stream->backup_route_url, route_url)) clear_active_backup_locked(stream);
+        if (!strcmp(stream->backup_job_route, route_url)) {
+            stream->backup_job_ticket = 0;
+            stream->backup_job_route[0] = '\0';
+        }
+    }
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -455,6 +470,8 @@ typedef struct {
     id owner;
     const void *cancel_key;
     double deadline;
+    TASStreamRef backup_ref;
+    uint64_t backup_ticket;
 } TASFetchContext;
 
 static _Thread_local TASFetchContext *g_fetch_context;
@@ -467,8 +484,18 @@ static double monotonic_seconds(void) {
 
 static bool fetch_cancelled(void) {
     TASFetchContext *context = g_fetch_context;
-    return !TPKAdblockEnabledFast() ||
-           (context && objc_getAssociatedObject(context->owner, context->cancel_key));
+    if (!TPKAdblockEnabledFast()) return true;
+    if (context && context->owner && context->cancel_key &&
+        objc_getAssociatedObject(context->owner, context->cancel_key)) return true;
+    if (context && context->backup_ticket) {
+        pthread_mutex_lock(&g_lock);
+        bool valid = stream_ref_matches_locked(context->backup_ref) &&
+            !g_streams[context->backup_ref.index].ad_exempt &&
+            g_streams[context->backup_ref.index].backup_job_ticket == context->backup_ticket;
+        pthread_mutex_unlock(&g_lock);
+        return !valid;
+    }
+    return false;
 }
 
 static bool fetch_budget_available(void) {
@@ -922,12 +949,13 @@ static void register_variant_routes_locked(TASStreamRef ref, const char *master_
     // A malformed or empty master should not retire every known route.
     if (!any) return;
     TASStreamContext *stream = &g_streams[ref.index];
-    bool backup_seen = false;
+    bool backup_seen = false, job_seen = false;
     for (size_t i = 0; i < TAS_MAX_VARIANT_ROUTES; i++) {
         TASVariantRoute *route = &g_variant_routes[i];
         if (!route->url[0] || route->stream_index != ref.index || route->generation != ref.generation) continue;
         if (seen[i]) {
             if (!strcmp(stream->backup_route_url, route->url)) backup_seen = true;
+            if (!strcmp(stream->backup_job_route, route->url)) job_seen = true;
             continue;
         }
         continuity_free(route->continuity[0]);
@@ -935,6 +963,7 @@ static void register_variant_routes_locked(TASStreamRef ref, const char *master_
         memset(route, 0, sizeof(*route));
     }
     if (!backup_seen) clear_active_backup_locked(stream);
+    if (!job_seen) { stream->backup_job_ticket = 0; stream->backup_job_route[0] = '\0'; }
 }
 
 static TASStreamRef stream_for_variant_locked(const char *url) {
@@ -1500,25 +1529,6 @@ static char *load_backup_master(const char *original_master, const char *channel
 
 // Upstream avoids repeated searches after exhausting alternatives. Bound the
 // iOS retry window per rendition so independent quality switches do not race.
-static bool claim_backup_search(TASStreamRef ref, const char *url) {
-    bool allowed = false;
-    double now = monotonic_seconds();
-    pthread_mutex_lock(&g_lock);
-    if (stream_ref_matches_locked(ref) && !g_streams[ref.index].ad_exempt) {
-        for (size_t i = 0; i < TAS_MAX_VARIANT_ROUTES; i++) {
-            TASVariantRoute *route = &g_variant_routes[i];
-            if (route->generation != ref.generation || strcmp(route->url, url)) continue;
-            if (now >= route->next_backup_search) {
-                route->next_backup_search = now + 20.0;
-                allowed = true;
-            }
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_lock);
-    return allowed;
-}
-
 static void reset_backup_search(TASStreamRef ref, const char *url) {
     pthread_mutex_lock(&g_lock);
     if (stream_ref_matches_locked(ref)) {
@@ -1533,15 +1543,16 @@ static void reset_backup_search(TASStreamRef ref, const char *url) {
     pthread_mutex_unlock(&g_lock);
 }
 
-static char *fetch_vaft_variant(const char *original_master, const char *channel, const char *route_url,
+static char *fetch_vaft_variant(const char *original_master, const char *channel,
                                 const char *resolution, const char *framerate,
                                 TASStreamRef stream_ref, bool require_video,
                                 int codec_family, const char *video_group,
-                                char **selected_base_out) {
+                                char **selected_base_out, size_t *player_out) {
     char *fallback = NULL;
     char *fallback_url = NULL;
     const char *fallback_type = NULL;
     *selected_base_out = NULL;
+    *player_out = TAS_PLAYER_TYPE_COUNT;
 
     // Keep the last successful player type for this channel generation, even
     // after returning to the main playlist. No extra probe on clean polls.
@@ -1594,18 +1605,7 @@ static char *fetch_vaft_variant(const char *original_master, const char *channel
             }
 
             if (!has_ads) {
-                pthread_mutex_lock(&g_lock);
-                if (stream_ref_matches_locked(stream_ref)) {
-                    TASStreamContext *stream = &g_streams[stream_ref.index];
-                    replace_owned_string(&stream->backup_variant_url, variant_url);
-                    copy_string(stream->backup_route_url, sizeof(stream->backup_route_url), route_url);
-                    stream->preferred_player_plus_one = player_index + 1;
-                    copy_string(stream->backup_player_type, sizeof(stream->backup_player_type),
-                                g_player_types[player_index]);
-                    stream->backup_created = time(NULL);
-                    stream->last_seen = stream->backup_created;
-                }
-                pthread_mutex_unlock(&g_lock);
+                *player_out = player_index;
                 fprintf(stderr, "[TAS] VAFT switched %s to clean %s HLS\n", channel, g_player_types[player_index]);
                 tas_diag_metric(TAS_DIAG_CLEAN_ALTERNATE, 1);
                 char detail[128];
@@ -1619,6 +1619,7 @@ static char *fetch_vaft_variant(const char *original_master, const char *channel
 
             free(variant);
             free(variant_url);
+            if (!fetch_budget_available()) break;
             clear_backup_master(stream_ref, player_index);
             if (!was_cached) break;
         }
@@ -1636,6 +1637,142 @@ static char *fetch_vaft_variant(const char *original_master, const char *channel
     }
     free(fallback_url);
     return NULL;
+}
+
+// Backup network work must never occupy a manifest-delivery worker. Two
+// utility jobs globally, at most one per stream, with no queued backlog.
+static dispatch_semaphore_t backup_slots(void) {
+    static dispatch_semaphore_t slots;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ slots = dispatch_semaphore_create(2); });
+    return slots;
+}
+
+typedef struct {
+    TASStreamRef ref;
+    uint64_t ticket;
+    char route[TAS_URL_CAPACITY];
+    char master[TAS_URL_CAPACITY];
+    char channel[512];
+    char variant[TAS_URL_CAPACITY];
+    char resolution[128], framerate[64], group[128];
+    bool require_video;
+    int codec;
+} TASBackupJob;
+
+static bool clean_backup_playlist(const char *text) {
+    return text && strlen(text) < TAS_MANIFEST_CAPACITY &&
+           starts_with(text, "#EXTM3U") && contains(text, "#EXTINF:") && !has_ad_markers(text);
+}
+
+static void schedule_backup(const TASStreamSnapshot *snapshot, const char *url,
+                            const char *resolution, const char *framerate,
+                            bool require_video, int codec, const char *group) {
+    if (!snapshot->master_url[0] || !snapshot->channel[0] || strlen(url) >= TAS_URL_CAPACITY) return;
+    if (dispatch_semaphore_wait(backup_slots(), DISPATCH_TIME_NOW) != 0) return;
+    TASBackupJob *job = calloc(1, sizeof(*job));
+    if (!job) { dispatch_semaphore_signal(backup_slots()); return; }
+    double now = monotonic_seconds();
+    pthread_mutex_lock(&g_lock);
+    if (stream_ref_matches_locked(snapshot->ref)) {
+        TASStreamContext *stream = &g_streams[snapshot->ref.index];
+        if (!stream->ad_exempt && !stream->backup_job_ticket) {
+            for (size_t i = 0; i < TAS_MAX_VARIANT_ROUTES; i++) {
+                TASVariantRoute *route = &g_variant_routes[i];
+                if (route->generation != snapshot->ref.generation || strcmp(route->url, url)) continue;
+                if (now >= route->next_backup_search) {
+                    job->ticket = g_next_backup_ticket++;
+                    if (!g_next_backup_ticket) g_next_backup_ticket = 1;
+                    stream->backup_job_ticket = job->ticket;
+                    copy_string(stream->backup_job_route, sizeof(stream->backup_job_route), url);
+                    route->next_backup_search = now + 20.0;
+                    if (!strcmp(stream->backup_route_url, url) && time(NULL) - stream->backup_created < 600)
+                        copy_string(job->variant, sizeof(job->variant), stream->backup_variant_url);
+                }
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (!job->ticket) { free(job); dispatch_semaphore_signal(backup_slots()); return; }
+    job->ref = snapshot->ref;
+    copy_string(job->route, sizeof(job->route), url);
+    copy_string(job->master, sizeof(job->master), snapshot->master_url);
+    copy_string(job->channel, sizeof(job->channel), snapshot->channel);
+    copy_string(job->resolution, sizeof(job->resolution), resolution);
+    copy_string(job->framerate, sizeof(job->framerate), framerate);
+    copy_string(job->group, sizeof(job->group), group);
+    job->require_video = require_video;
+    job->codec = codec;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        TASFetchContext context = { .deadline = monotonic_seconds() + 10.0,
+                                    .backup_ref = job->ref, .backup_ticket = job->ticket };
+        TASFetchContext *previous = g_fetch_context;
+        g_fetch_context = &context;
+        char *playlist = NULL, *base = NULL;
+        size_t player = TAS_PLAYER_TYPE_COUNT;
+        if (job->variant[0] && fetch_budget_available()) {
+            id data = nil, response = nil;
+            if (fetch_bytes(job->variant, &data, &response)) playlist = copy_data_text(data);
+            if (clean_backup_playlist(playlist)) base = strdup(job->variant);
+            else { free(playlist); playlist = NULL; }
+        }
+        if (!playlist && fetch_budget_available()) {
+            playlist = fetch_vaft_variant(job->master, job->channel, job->resolution, job->framerate,
+                                          job->ref, job->require_video, job->codec, job->group, &base, &player);
+        }
+        bool usable = !fetch_cancelled() && clean_backup_playlist(playlist) && base &&
+                      strlen(base) < TAS_URL_CAPACITY;
+        pthread_mutex_lock(&g_lock);
+        if (stream_ref_matches_locked(job->ref)) {
+            TASStreamContext *stream = &g_streams[job->ref.index];
+            if (!stream->ad_exempt && stream->backup_job_ticket == job->ticket) {
+                stream->backup_job_ticket = 0;
+                stream->backup_job_route[0] = '\0';
+                for (size_t i = 0; i < TAS_MAX_VARIANT_ROUTES; i++) {
+                    TASVariantRoute *route = &g_variant_routes[i];
+                    if (route->generation != job->ref.generation || strcmp(route->url, job->route)) continue;
+                    route->next_backup_search = monotonic_seconds() + (usable ? 0.5 : 20.0);
+                    if (usable) {
+                        replace_owned_string(&stream->backup_variant_url, base);
+                        replace_owned_string(&stream->backup_playlist, playlist);
+                        copy_string(stream->backup_route_url, sizeof(stream->backup_route_url), job->route);
+                        stream->backup_playlist_at = monotonic_seconds();
+                        if (player < TAS_PLAYER_TYPE_COUNT) {
+                            stream->preferred_player_plus_one = player + 1;
+                            copy_string(stream->backup_player_type, sizeof(stream->backup_player_type), g_player_types[player]);
+                            stream->backup_created = time(NULL);
+                        }
+                    } else if (!strcmp(stream->backup_route_url, job->route)) {
+                        clear_active_backup_locked(stream);
+                    }
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_lock);
+        g_fetch_context = previous;
+        free(playlist); free(base); free(job);
+        dispatch_semaphore_signal(backup_slots());
+    });
+}
+
+static char *fresh_backup(TASStreamRef ref, const char *route_url, char **base) {
+    char *playlist = NULL;
+    *base = NULL;
+    pthread_mutex_lock(&g_lock);
+    if (stream_ref_matches_locked(ref)) {
+        TASStreamContext *stream = &g_streams[ref.index];
+        if (!stream->ad_exempt && !strcmp(stream->backup_route_url, route_url) &&
+            stream->backup_playlist && stream->backup_variant_url &&
+            monotonic_seconds() - stream->backup_playlist_at <= 2.0) {
+            playlist = strdup(stream->backup_playlist);
+            *base = strdup(stream->backup_variant_url);
+            if (!playlist || !*base) { free(playlist); free(*base); playlist = *base = NULL; }
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return playlist;
 }
 
 static char *strip_ad_segments(const char *playlist, const char *base_url, TASStreamRef owner) {
@@ -2139,42 +2276,14 @@ static char *process_manifest_impl(const char *url, const char *playlist, bool c
         filtered = true;
         tas_diag_log_url("VAFT_LIVE_RESUMED", url, "source_marker=confirmed action=return_to_main");
     } else if (has_ads) {
-        if (stream.backup_variant_url[0] && time(NULL) - stream.backup_created < 600) {
-            id backup_data = nil;
-            id backup_response = nil;
-            if (fetch_bytes(stream.backup_variant_url, &backup_data, &backup_response)) {
-                char *candidate = copy_data_text(backup_data);
-                if (candidate && starts_with(candidate, "#EXTM3U") && contains(candidate, "#EXTINF:") && !has_ad_markers(candidate)) {
-                    selected = candidate;
-                    selected_base = strdup(stream.backup_variant_url);
-                } else {
-                    free(candidate);
-                    clear_active_backup(stream.ref, url);
-                }
-            }
-        }
-        if (!selected && stream.master_url[0] && stream.channel[0] && claim_backup_search(stream.ref, url)) {
-            selected = fetch_vaft_variant(stream.master_url, stream.channel, url, resolution, framerate,
-                                          stream.ref, !original_audio_only, codec_family, video_group, &selected_base);
-        }
-        if (fetch_cancelled()) {
-            free(selected);
-            free(selected_base);
-            free(stream.master_manifest);
-            return custom_scheme ? rewrite_manifest_urls(playlist, url, false) : strdup(playlist);
-        }
+        selected = fresh_backup(stream.ref, url, &selected_base);
+        schedule_backup(&stream, url, resolution, framerate, !original_audio_only, codec_family, video_group);
         if (!selected) {
+            // Playback-first fallback: never hold a playlist waiting for an
+            // alternate, or inject a blank segment that may stall its decoder.
             selected = strdup(playlist);
             selected_base = strdup(url);
-            fprintf(stderr, "[TAS] VAFT alternates unavailable; suppressing stitched segments\n");
-            tas_diag_log_url("VAFT_ALTERNATES_UNAVAILABLE", url,
-                             "action=use_original_and_suppress_known_ad_segments");
-        }
-        if (has_ad_markers(selected)) {
-            char *stripped = strip_ad_segments(selected, selected_base, stream.ref);
-            free(selected);
-            selected = stripped;
-            filtered = true;
+            tas_diag_log_url("VAFT_BACKUP_PENDING", url, "action=deliver_original_without_wait");
         }
     } else {
         clear_active_backup(stream.ref, url);
@@ -2195,7 +2304,7 @@ static char *process_manifest_impl(const char *url, const char *playlist, bool c
 }
 
 static char *process_manifest(const char *url, const char *playlist, bool custom_scheme, id owner, const void *cancel_key) {
-    TASFetchContext context = { owner, cancel_key, monotonic_seconds() + 10.0 };
+    TASFetchContext context = { .owner = owner, .cancel_key = cancel_key, .deadline = monotonic_seconds() + 10.0 };
     TASFetchContext *previous = g_fetch_context;
     g_fetch_context = &context;
     char *result = fetch_cancelled() ? (custom_scheme ? rewrite_manifest_urls(playlist, url, false) : strdup(playlist)) : process_manifest_impl(url, playlist, custom_scheme);
