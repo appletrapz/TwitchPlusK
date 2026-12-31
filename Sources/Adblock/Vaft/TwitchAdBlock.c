@@ -1757,6 +1757,15 @@ static void schedule_backup(const TASStreamSnapshot *snapshot, const char *url,
     });
 }
 
+static double backup_freshness_window(const char *playlist) {
+    const char *tag = strstr(playlist, "#EXT-X-TARGETDURATION:");
+    if (!tag) return 2.0;
+    double duration = strtod(tag + sizeof("#EXT-X-TARGETDURATION:") - 1, NULL);
+    if (!isfinite(duration) || duration <= 0) return 2.0;
+    // Allow one complete advertised polling interval, with a bounded margin.
+    return fmin(6.0, fmax(2.0, duration * 1.5));
+}
+
 static char *fresh_backup(TASStreamRef ref, const char *route_url, char **base) {
     char *playlist = NULL;
     *base = NULL;
@@ -1765,7 +1774,7 @@ static char *fresh_backup(TASStreamRef ref, const char *route_url, char **base) 
         TASStreamContext *stream = &g_streams[ref.index];
         if (!stream->ad_exempt && !strcmp(stream->backup_route_url, route_url) &&
             stream->backup_playlist && stream->backup_variant_url &&
-            monotonic_seconds() - stream->backup_playlist_at <= 2.0) {
+            monotonic_seconds() - stream->backup_playlist_at <= backup_freshness_window(stream->backup_playlist)) {
             playlist = strdup(stream->backup_playlist);
             *base = strdup(stream->backup_variant_url);
             if (!playlist || !*base) { free(playlist); free(*base); playlist = *base = NULL; }
@@ -2187,6 +2196,48 @@ static char *continuity_update(TASContinuity *state, const char *text, uint64_t 
     return result;
 }
 
+// Do not start a new source unless its complete segments can extend the
+// already delivered timeline. Incompatible/lagging alternatives are not
+// worth a decoder discontinuity or an indefinitely frozen playlist window.
+static bool backup_can_extend(const TASContinuityPlaylist *output,
+                              const TASContinuityPlaylist *candidate) {
+    if (!output->count || !candidate->count || !output->target) return false;
+    const TASContinuitySegment *last = &output->segments[output->count - 1];
+    double end = last->date + last->duration;
+    bool extends = false;
+    for (size_t i = 0; i < candidate->count; i++) {
+        const TASContinuitySegment *segment = &candidate->segments[i];
+        if (segment->date < end - 0.001) continue;
+        if (!extends && segment->date > end + output->target) return false;
+        if (round(segment->duration) > output->target) return false;
+        extends = true;
+    }
+    return extends;
+}
+
+static bool backup_switch_ready(TASStreamRef ref, const char *route_url,
+                                const char *source_url, const char *candidate,
+                                bool custom_scheme) {
+    TASContinuityPlaylist parsed;
+    if (!continuity_parse(candidate, &parsed)) return false;
+    bool ready = false;
+    uint64_t source = tas_playback_url_id(source_url);
+    pthread_mutex_lock(&g_lock);
+    if (stream_ref_matches_locked(ref) && !g_streams[ref.index].ad_exempt) {
+        for (size_t i = 0; i < TAS_MAX_VARIANT_ROUTES; i++) {
+            TASVariantRoute *route = &g_variant_routes[i];
+            if (route->generation != ref.generation || strcmp(route->url, route_url)) continue;
+            TASContinuity *state = route->continuity[custom_scheme ? 1 : 0];
+            ready = state && state->output.count &&
+                    (state->source == source || backup_can_extend(&state->output, &parsed));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    continuity_playlist_clear(&parsed);
+    return ready;
+}
+
 static char *continuous_manifest(TASStreamRef ref, const char *route_url, const char *source_url, const char *text, bool custom_scheme) {
     char *result = NULL;
     pthread_mutex_lock(&g_lock);
@@ -2277,6 +2328,11 @@ static char *process_manifest_impl(const char *url, const char *playlist, bool c
         tas_diag_log_url("VAFT_LIVE_RESUMED", url, "source_marker=confirmed action=return_to_main");
     } else if (has_ads) {
         selected = fresh_backup(stream.ref, url, &selected_base);
+        if (selected && !backup_switch_ready(stream.ref, url, selected_base, selected, custom_scheme)) {
+            free(selected); free(selected_base);
+            selected = selected_base = NULL;
+            tas_diag_log_url("VAFT_BACKUP_NOT_ALIGNED", url, "action=retain_primary");
+        }
         schedule_backup(&stream, url, resolution, framerate, !original_audio_only, codec_family, video_group);
         if (!selected) {
             // Playback-first fallback: never hold a playlist waiting for an
